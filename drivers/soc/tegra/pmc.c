@@ -4977,6 +4977,7 @@ enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void)
 {
 	return early_pmc->suspend_mode;
 }
+EXPORT_SYMBOL_GPL(tegra_pmc_get_suspend_mode);
 
 void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode)
 {
