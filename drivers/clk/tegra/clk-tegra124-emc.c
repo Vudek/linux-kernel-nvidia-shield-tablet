@@ -237,14 +237,13 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
 		pr_err("cannot change parent %s rate to %ld: %d\n",
 		       __clk_get_name(timing->parent), timing->parent_rate,
 		       err);
-
-		return err;
+		goto out;
 	}
 
 	err = clk_prepare_enable(timing->parent);
 	if (err) {
 		pr_err("cannot enable parent clock: %d\n", err);
-		return err;
+		goto out;
 	}
 
 	div = timing->parent_rate / (timing->rate / 2) - 2;
@@ -252,7 +251,7 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
 	err = tegra->prepare_timing_change(emc, timing->rate);
 	if (err) {
 		clk_disable_unprepare(timing->parent);
-		return err;
+		goto out;
 	}
 
 	spin_lock_irqsave(tegra->lock, flags);
@@ -275,9 +274,10 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
 	clk_disable_unprepare(tegra->prev_parent);
 
 	tegra->prev_parent = timing->parent;
-	tegra->changing_timing = false;
 
-	return 0;
+out:
+	tegra->changing_timing = false;
+	return err;
 }
 
 /*
