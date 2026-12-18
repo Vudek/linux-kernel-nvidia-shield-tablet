@@ -1289,16 +1289,65 @@ remove_nodes:
 	return dev_err_probe(emc->dev, err, "failed to initialize ICC\n");
 }
 
+static bool tegra124_emc_timing_active(struct tegra_emc *emc, unsigned long rate)
+{
+	return emc->last_timing.rate == rate &&
+	       tegra124_clk_emc_matches(emc->clk, rate);
+}
+
+static int tegra124_emc_config_clks(struct device *dev, struct opp_table *table,
+				    struct dev_pm_opp *opp, void *data, bool scaling_down)
+{
+	struct tegra_emc *emc = dev_get_drvdata(dev);
+	unsigned long rate;
+	int err;
+
+	/* The requested timing may be below the OPP frequency ceiling. */
+	if (data)
+		rate = *(unsigned long *)data;
+	else if (opp)
+		rate = dev_pm_opp_get_freq(opp);
+	else
+		return -EINVAL;
+
+	/* The initial voltage vote need not run a timing change at all. */
+	if ((!emc->last_timing.rate && clk_get_rate(emc->clk) == rate) ||
+	    tegra124_emc_timing_active(emc, rate))
+		return 0;
+
+	err = clk_set_rate(emc->clk, rate);
+	if (err)
+		return err;
+
+	/*
+	 * CCF can swallow a provider error, even after switching to an
+	 * intermediate parent. Only the completion callback records the
+	 * selected timing. Verify it and the live clock path before OPP
+	 * can lower the voltage or commit the new operating point.
+	 */
+	if (tegra124_emc_timing_active(emc, rate))
+		return 0;
+
+	dev_err_ratelimited(dev, "EMC timing %lu not applied (clock %lu, timing %lu)\n",
+			    rate, clk_get_rate(emc->clk), emc->last_timing.rate);
+	return -EIO;
+}
+
 static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
 {
+	static const char * const clk_names[] = { "emc", NULL };
 	u32 hw_version = BIT(tegra_sku_info.soc_speedo_id);
+	struct dev_pm_opp_config config = {
+		.clk_names = clk_names,
+		.config_clks = tegra124_emc_config_clks,
+		.supported_hw = &hw_version,
+		.supported_hw_count = 1,
+	};
 	int opp_token, err;
 
-	err = dev_pm_opp_set_supported_hw(emc->dev, &hw_version, 1);
-	if (err < 0)
-		return dev_err_probe(emc->dev, err, "failed to set OPP supported HW\n");
-
-	opp_token = err;
+	opp_token = dev_pm_opp_set_config(emc->dev, &config);
+	if (opp_token < 0)
+		return dev_err_probe(emc->dev, opp_token, "failed to configure OPP table\n");
 
 	err = dev_pm_opp_of_add_table(emc->dev);
 	if (err) {
@@ -1308,7 +1357,7 @@ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
 		else
 			dev_err_probe(emc->dev, err, "failed to add OPP table\n");
 
-		goto put_hw_table;
+		goto clear_config;
 	}
 
 	dev_info_once(emc->dev, "OPP HW ver. 0x%x, current clock rate %lu MHz\n",
@@ -1325,8 +1374,8 @@ static int tegra124_emc_opp_table_init(struct tegra_emc *emc)
 
 remove_table:
 	dev_pm_opp_of_remove_table(emc->dev);
-put_hw_table:
-	dev_pm_opp_put_supported_hw(opp_token);
+clear_config:
+	dev_pm_opp_clear_config(opp_token);
 
 	return err;
 }
