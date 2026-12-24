@@ -758,20 +758,38 @@ done:
 	uart_port_unlock_irqrestore(u, flags);
 }
 
+static unsigned int tegra_rx_dma_stop_mismatches;
+
 static void tegra_uart_terminate_rx_dma(struct tegra_uart_port *tup)
 {
-	struct dma_tx_state state;
+	struct dma_tx_state state_before, state_after;
 
 	if (!tup->rx_dma_active) {
 		do_handle_rx_pio(tup);
 		return;
 	}
 
-	dmaengine_pause(tup->rx_dma_chan);
-	dmaengine_tx_status(tup->rx_dma_chan, tup->rx_cookie, &state);
+	/*
+	 * tegra20-apb-dma has no ->device_pause(), so dmaengine_pause()
+	 * returns -ENOSYS and the channel keeps running.  Keep the old
+	 * pre-stop snapshot only as a diagnostic, then terminate first and
+	 * read the final residue before copying the RX buffer.
+	 */
+	dmaengine_tx_status(tup->rx_dma_chan, tup->rx_cookie, &state_before);
 	dmaengine_terminate_all(tup->rx_dma_chan);
+	dmaengine_tx_status(tup->rx_dma_chan, tup->rx_cookie, &state_after);
 
-	tegra_uart_rx_buffer_push(tup, state.residue);
+	if (state_after.residue != state_before.residue) {
+		tegra_rx_dma_stop_mismatches++;
+		dev_info_ratelimited(tup->uport.dev,
+			"RX DMA stop residue changed: before=%u after=%u delta=%u mismatches=%u\n",
+			state_before.residue, state_after.residue,
+			state_before.residue > state_after.residue ?
+				state_before.residue - state_after.residue : 0,
+			tegra_rx_dma_stop_mismatches);
+	}
+
+	tegra_uart_rx_buffer_push(tup, state_after.residue);
 	tup->rx_dma_active = false;
 }
 
