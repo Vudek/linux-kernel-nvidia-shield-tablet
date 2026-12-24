@@ -3885,6 +3885,35 @@ static int hci_read_buffer_size_sync(struct hci_dev *hdev)
 				     0, NULL, HCI_CMD_TIMEOUT);
 }
 
+static int hci_set_host_buffer_size_sync(struct hci_dev *hdev)
+{
+	struct hci_cp_host_buffer_size cp;
+	int err;
+
+	/*
+	 * Android's Broadcom host stack sends HCI_Host_Buffer_Size right
+	 * after Read_Buffer_Size.  Linux never sends it; on BCM43241 this
+	 * was observed to drop ACL fragments under A2DP load.  Keep the
+	 * change scoped to Broadcom controllers and the tested sizing.
+	 */
+	if (hdev->manufacturer != 15 || !(hdev->commands[10] & BIT(6)))
+		return 0;
+
+	cp.acl_mtu = cpu_to_le16(1021);
+	cp.sco_mtu = 0xff;
+	cp.acl_max_pkt = cpu_to_le16(20);
+	cp.sco_max_pkt = cpu_to_le16(10);
+
+	err = __hci_cmd_sync_status(hdev, HCI_OP_HOST_BUFFER_SIZE,
+				    sizeof(cp), &cp, HCI_CMD_TIMEOUT);
+	if (err)
+		bt_dev_err(hdev, "Host Buffer Size failed (%d)", err);
+	else
+		bt_dev_info(hdev, "Host Buffer Size configured: ACL 1021/20 SCO 255/10");
+
+	return 0;
+}
+
 /* Read Class of Device */
 static int hci_read_dev_class_sync(struct hci_dev *hdev)
 {
@@ -4001,6 +4030,8 @@ static int hci_write_sync_flowctl_sync(struct hci_dev *hdev)
 static const struct hci_init_stage br_init2[] = {
 	/* HCI_OP_READ_BUFFER_SIZE */
 	HCI_INIT(hci_read_buffer_size_sync),
+	/* HCI_OP_HOST_BUFFER_SIZE */
+	HCI_INIT(hci_set_host_buffer_size_sync),
 	/* HCI_OP_READ_CLASS_OF_DEV */
 	HCI_INIT(hci_read_dev_class_sync),
 	/* HCI_OP_READ_LOCAL_NAME */
