@@ -194,3 +194,12 @@ sphinx_*/
 
 # bc language scripts (not LLVM bitcode)
 !kernel/time/timeconst.bc
+
+# Local development backups and editor files
+*.orig
+*.orig-*
+*.rej
+*.swp
+*.swo
+.idea/
+.vscode/
