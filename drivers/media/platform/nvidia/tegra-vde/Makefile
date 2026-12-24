@@ -1,3 +1,3 @@
 # SPDX-License-Identifier: GPL-2.0
-tegra-vde-y := vde.o iommu.o dmabuf-cache.o h264.o v4l2.o
+tegra-vde-y := vde.o iommu.o dmabuf-cache.o h264.o v4l2.o tegra124-layout-arm.o
 obj-$(CONFIG_VIDEO_TEGRA_VDE)	+= tegra-vde.o

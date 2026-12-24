@@ -1214,16 +1214,12 @@ static int of_count_icc_providers(struct device_node *np)
 	return count;
 }
 
-void icc_sync_state(struct device *dev)
+static int icc_sync_calls;
+
+static void icc_sync_providers(void)
 {
 	struct icc_provider *p;
 	struct icc_node *n;
-	static int count;
-
-	count++;
-
-	if (count < providers_count)
-		return;
 
 	mutex_lock(&icc_lock);
 	mutex_lock(&icc_bw_lock);
@@ -1242,7 +1238,36 @@ void icc_sync_state(struct device *dev)
 	mutex_unlock(&icc_bw_lock);
 	mutex_unlock(&icc_lock);
 }
+
+void icc_sync_state(struct device *dev)
+{
+	icc_sync_calls++;
+
+	if (icc_sync_calls < providers_count)
+		return;
+
+	icc_sync_providers();
+}
 EXPORT_SYMBOL_GPL(icc_sync_state);
+
+/*
+ * Some providers never reach icc_sync_state() because one of their optional
+ * consumers is not bound, leaving every node's boot-time INT_MAX bandwidth
+ * floor in place.  On Tegra124 that pins the EMC clock to its maximum rate
+ * forever, even when the display is off.  Force the sync once all built-in
+ * devices have probed so unused providers cannot keep the floor alive.
+ */
+static int __init icc_late_sync(void)
+{
+	if (!synced_state) {
+		pr_info("interconnect: forcing provider sync (%d of %d providers synced)\n",
+			icc_sync_calls, providers_count);
+		icc_sync_providers();
+	}
+
+	return 0;
+}
+late_initcall(icc_late_sync);
 
 static int __init icc_init(void)
 {

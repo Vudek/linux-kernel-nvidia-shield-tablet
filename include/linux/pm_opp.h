@@ -189,6 +189,8 @@ struct dev_pm_opp *dev_pm_opp_get(struct dev_pm_opp *opp);
 void dev_pm_opp_put(struct dev_pm_opp *opp);
 
 int dev_pm_opp_add_dynamic(struct device *dev, struct dev_pm_opp_data *opp);
+struct dev_pm_opp *dev_pm_opp_add_owned(struct device *dev, unsigned long freq);
+void dev_pm_opp_remove_owned(struct dev_pm_opp *opp);
 
 void dev_pm_opp_remove(struct device *dev, unsigned long freq);
 void dev_pm_opp_remove_all_dynamic(struct device *dev);
@@ -392,6 +394,14 @@ dev_pm_opp_add_dynamic(struct device *dev, struct dev_pm_opp_data *opp)
 {
 	return -EOPNOTSUPP;
 }
+
+static inline struct dev_pm_opp *
+dev_pm_opp_add_owned(struct device *dev, unsigned long freq)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+static inline void dev_pm_opp_remove_owned(struct dev_pm_opp *opp) {}
 
 static inline void dev_pm_opp_remove(struct device *dev, unsigned long freq)
 {

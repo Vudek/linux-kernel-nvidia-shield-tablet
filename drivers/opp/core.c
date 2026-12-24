@@ -15,6 +15,7 @@
 #include <linux/err.h>
 #include <linux/device.h>
 #include <linux/export.h>
+#include <linux/limits.h>
 #include <linux/pm_domain.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -554,6 +555,8 @@ static struct dev_pm_opp *_opp_table_find_key(struct opp_table *opp_table,
 	guard(mutex)(&opp_table->lock);
 
 	list_for_each_entry(temp_opp, &opp_table->opp_list, node) {
+		if (temp_opp->removed)
+			continue;
 		if (temp_opp->available == available) {
 			if (compare(&opp, temp_opp, read(temp_opp, index), *key))
 				break;
@@ -587,6 +590,8 @@ static struct dev_pm_opp *_opp_table_find_opp_key(struct opp_table *opp_table,
 	guard(mutex)(&opp_table->lock);
 
 	list_for_each_entry(temp_opp, &opp_table->opp_list, node) {
+		if (temp_opp->removed)
+			continue;
 		if (temp_opp->available == available) {
 			read(temp_opp, 0, &temp_key);
 			if (compare(&opp, temp_opp, &temp_key, key)) {
@@ -1239,7 +1244,7 @@ static int _set_required_opps(struct device *dev, struct opp_table *opp_table,
 
 static void _find_current_opp(struct device *dev, struct opp_table *opp_table)
 {
-	struct dev_pm_opp *opp = ERR_PTR(-ENODEV);
+	struct dev_pm_opp *opp = ERR_PTR(-ENODEV), *iter;
 	unsigned long freq;
 
 	if (!IS_ERR(opp_table->clk)) {
@@ -1254,8 +1259,13 @@ static void _find_current_opp(struct device *dev, struct opp_table *opp_table)
 	 */
 	if (IS_ERR(opp)) {
 		guard(mutex)(&opp_table->lock);
-		opp = dev_pm_opp_get(list_first_entry(&opp_table->opp_list,
-						      struct dev_pm_opp, node));
+		opp = NULL;
+		list_for_each_entry(iter, &opp_table->opp_list, node) {
+			if (iter->removed)
+				continue;
+			opp = dev_pm_opp_get(iter);
+			break;
+		}
 	}
 
 	opp_table->current_opp = opp;
@@ -1294,6 +1304,167 @@ out:
 	return ret;
 }
 
+/* Reservations exclude core scaling even before insertion or after consume. */
+static void _opp_config_drain(struct opp_table *opp_table);
+
+/* Caller holds the table mutex; pending void releases take priority. */
+static bool _opp_config_busy(struct opp_table *opp_table)
+{
+	return opp_table->config_active || !list_empty(&opp_table->config_pending);
+}
+
+/* 1 reuses published paths; 0 reserves discovery without holding the mutex. */
+int _opp_icc_begin(struct opp_table *opp_table)
+{
+	guard(mutex)(&opp_table->lock);
+
+	if (_opp_config_busy(opp_table) || opp_table->icc_config_active ||
+	    opp_table->of_parse_active || opp_table->owned_users ||
+	    opp_table->dynamic_users || opp_table->scaling_active ||
+	    opp_table->clock_config_active)
+		return -EBUSY;
+	if (opp_table->paths)
+		return 1;
+
+	/* Entry allocation already consumed these dimensions, even if retired. */
+	if (!list_empty(&opp_table->opp_list) || opp_table->parsed_static_opps ||
+	    opp_table->current_opp || opp_table->enabled || opp_table->path_count)
+		return -EBUSY;
+	opp_table->icc_config_active = true;
+	return 0;
+}
+
+/* Caller owns a table reference; provider cleanup precedes reservation release. */
+void _opp_icc_end(struct opp_table *opp_table, struct icc_path **paths,
+		  unsigned int count)
+{
+	scoped_guard(mutex, &opp_table->lock) {
+		if (paths) {
+			opp_table->paths = paths;
+			opp_table->path_count = count;
+		}
+		opp_table->icc_config_active = false;
+	}
+	_opp_config_drain(opp_table);
+}
+
+/* 1 is a completed parse reuse; 0 reserves a new parse, not a registration. */
+int _opp_of_parse_begin(struct opp_table *opp_table)
+{
+	guard(mutex)(&opp_table->lock);
+
+	if (_opp_config_busy(opp_table) || opp_table->icc_config_active ||
+	    opp_table->of_parse_active ||
+	    opp_table->owned_users || opp_table->dynamic_users ||
+	    opp_table->scaling_active || opp_table->clock_config_active)
+		return -EBUSY;
+	if (opp_table->parsed_static_opps) {
+		if (opp_table->parsed_static_opps == UINT_MAX)
+			return -EOVERFLOW;
+		opp_table->parsed_static_opps++;
+		return 1;
+	}
+	if (opp_table->current_opp || opp_table->enabled)
+		return -EBUSY;
+
+	opp_table->of_parse_active = true;
+	return 0;
+}
+
+static int _opp_config_begin(struct opp_table *opp_table)
+{
+	guard(mutex)(&opp_table->lock);
+
+	if (_opp_config_busy(opp_table) || opp_table->owned_users ||
+	    opp_table->of_parse_active || opp_table->icc_config_active ||
+	    opp_table->scaling_active || opp_table->clock_config_active ||
+	    opp_table->dynamic_users || !list_empty(&opp_table->opp_list) ||
+	    opp_table->current_opp || opp_table->enabled)
+		return -EBUSY;
+	opp_table->config_active = true;
+	return 0;
+}
+
+static void _opp_config_end(struct opp_table *opp_table)
+{
+	scoped_guard(mutex, &opp_table->lock)
+		opp_table->config_active = false;
+	_opp_config_drain(opp_table);
+}
+
+static int _opp_dynamic_begin(struct opp_table *opp_table)
+{
+	guard(mutex)(&opp_table->lock);
+
+	if (_opp_config_busy(opp_table) || opp_table->clock_config_active ||
+	    opp_table->of_parse_active || opp_table->icc_config_active ||
+	    opp_table->scaling_active ||
+	    (opp_table->owned_users && opp_table->regulator_count != 1))
+		return -EBUSY;
+	if (opp_table->dynamic_users == UINT_MAX)
+		return -EOVERFLOW;
+
+	opp_table->dynamic_users++;
+	/* Do not write even the same value while owned readers use this table. */
+	if (opp_table->regulator_count != 1)
+		opp_table->regulator_count = 1;
+	return 0;
+}
+
+static void _opp_dynamic_end(struct opp_table *opp_table)
+{
+	scoped_guard(mutex, &opp_table->lock)
+		opp_table->dynamic_users--;
+	_opp_config_drain(opp_table);
+}
+
+static int _opp_owned_begin(struct opp_table *opp_table)
+{
+	guard(mutex)(&opp_table->lock);
+
+	if (_opp_config_busy(opp_table) || opp_table->scaling_active ||
+	    opp_table->of_parse_active || opp_table->icc_config_active ||
+	    opp_table->clock_config_active ||
+	    opp_table->dynamic_users || opp_table->current_opp || opp_table->enabled)
+		return -EBUSY;
+	if (opp_table->owned_users == UINT_MAX)
+		return -EOVERFLOW;
+	opp_table->owned_users++;
+	return 0;
+}
+
+static void _opp_owned_end(struct opp_table *opp_table)
+{
+	scoped_guard(mutex, &opp_table->lock)
+		opp_table->owned_users--;
+	_opp_config_drain(opp_table);
+}
+
+static struct opp_table *_opp_scaling_begin(struct opp_table *opp_table)
+{
+	guard(mutex)(&opp_table->lock);
+
+	if (_opp_config_busy(opp_table) || opp_table->owned_users ||
+	    opp_table->of_parse_active || opp_table->icc_config_active ||
+	    opp_table->scaling_active ||
+	    opp_table->clock_config_active || opp_table->dynamic_users)
+		return ERR_PTR(-EBUSY);
+	opp_table->scaling_active = true;
+	return opp_table;
+}
+
+static void _opp_scaling_end(struct opp_table *opp_table)
+{
+	if (IS_ERR_OR_NULL(opp_table))
+		return;
+
+	scoped_guard(mutex, &opp_table->lock)
+		opp_table->scaling_active = false;
+	_opp_config_drain(opp_table);
+}
+
+DEFINE_FREE(end_opp_scaling, struct opp_table *, _opp_scaling_end(_T))
+
 static int _set_opp(struct device *dev, struct opp_table *opp_table,
 		    struct dev_pm_opp *opp, void *clk_data, bool forced)
 {
@@ -1306,6 +1477,8 @@ static int _set_opp(struct device *dev, struct opp_table *opp_table,
 	/* Find the currently set OPP if we don't know already */
 	if (unlikely(!opp_table->current_opp))
 		_find_current_opp(dev, opp_table);
+	if (unlikely(!opp_table->current_opp))
+		return _disable_opp_table(dev, opp_table);
 
 	old_opp = opp_table->current_opp;
 
@@ -1418,11 +1591,16 @@ int dev_pm_opp_set_rate(struct device *dev, unsigned long target_freq)
 
 	struct opp_table *opp_table __free(put_opp_table) =
 		_find_opp_table(dev);
+	struct opp_table *scaling_table __free(end_opp_scaling) = NULL;
 
 	if (IS_ERR(opp_table)) {
 		dev_err(dev, "%s: device's opp table doesn't exist\n", __func__);
 		return PTR_ERR(opp_table);
 	}
+
+	scaling_table = _opp_scaling_begin(opp_table);
+	if (IS_ERR(scaling_table))
+		return PTR_ERR(scaling_table);
 
 	if (target_freq) {
 		/*
@@ -1482,11 +1660,16 @@ int dev_pm_opp_set_opp(struct device *dev, struct dev_pm_opp *opp)
 {
 	struct opp_table *opp_table __free(put_opp_table) =
 		_find_opp_table(dev);
+	struct opp_table *scaling_table __free(end_opp_scaling) = NULL;
 
 	if (IS_ERR(opp_table)) {
 		dev_err(dev, "%s: device opp doesn't exist\n", __func__);
 		return PTR_ERR(opp_table);
 	}
+
+	scaling_table = _opp_scaling_begin(opp_table);
+	if (IS_ERR(scaling_table))
+		return PTR_ERR(scaling_table);
 
 	return _set_opp(dev, opp_table, opp, NULL, false);
 }
@@ -1539,6 +1722,9 @@ static struct opp_table *_allocate_opp_table(struct device *dev, int index)
 	mutex_init(&opp_table->lock);
 	INIT_LIST_HEAD(&opp_table->dev_list);
 	INIT_LIST_HEAD(&opp_table->lazy);
+	INIT_LIST_HEAD(&opp_table->opp_list);
+	INIT_LIST_HEAD(&opp_table->config_pending);
+	kref_init(&opp_table->kref);
 
 	opp_table->clk = ERR_PTR(-ENODEV);
 
@@ -1564,8 +1750,6 @@ static struct opp_table *_allocate_opp_table(struct device *dev, int index)
 	}
 
 	BLOCKING_INIT_NOTIFIER_HEAD(&opp_table->head);
-	INIT_LIST_HEAD(&opp_table->opp_list);
-	kref_init(&opp_table->kref);
 
 	return opp_table;
 
@@ -1578,18 +1762,53 @@ err:
 	return ERR_PTR(ret);
 }
 
+/* NULL means a read-only clock reuse, not an acquired transaction. */
+static struct opp_table *_opp_clock_begin(struct opp_table *opp_table)
+{
+	guard(mutex)(&opp_table->lock);
+
+	if (_opp_config_busy(opp_table) || opp_table->clock_config_active ||
+	    opp_table->of_parse_active || opp_table->icc_config_active)
+		return ERR_PTR(-EBUSY);
+	if (!IS_ERR(opp_table->clk) || opp_table->clks)
+		return NULL;
+
+	/* An absent clock must not be retried during owned or dynamic use. */
+	if (opp_table->owned_users || opp_table->dynamic_users) {
+		if (PTR_ERR(opp_table->clk) == -ENOENT && opp_table->clk_count == 1)
+			return NULL;
+		return ERR_PTR(-EBUSY);
+	}
+	if (opp_table->scaling_active)
+		return ERR_PTR(-EBUSY);
+
+	opp_table->clock_config_active = true;
+	return opp_table;
+}
+
+static void _opp_clock_end(struct opp_table *opp_table)
+{
+	scoped_guard(mutex, &opp_table->lock)
+		opp_table->clock_config_active = false;
+	_opp_config_drain(opp_table);
+}
+
 static struct opp_table *_update_opp_table_clk(struct device *dev,
 					       struct opp_table *opp_table,
 					       bool getclk)
 {
+	struct opp_table *clock_table;
 	int ret;
 
-	/*
-	 * Return early if we don't need to get clk or we have already done it
-	 * earlier.
-	 */
-	if (!getclk || IS_ERR(opp_table) || !IS_ERR(opp_table->clk) ||
-	    opp_table->clks)
+	if (!getclk || IS_ERR(opp_table))
+		return opp_table;
+
+	clock_table = _opp_clock_begin(opp_table);
+	if (IS_ERR(clock_table)) {
+		ret = PTR_ERR(clock_table);
+		goto fail_table;
+	}
+	if (!clock_table)
 		return opp_table;
 
 	/* Find clk for the device */
@@ -1599,6 +1818,7 @@ static struct opp_table *_update_opp_table_clk(struct device *dev,
 	if (!ret) {
 		opp_table->config_clks = _opp_config_clk_single;
 		opp_table->clk_count = 1;
+		_opp_clock_end(opp_table);
 		return opp_table;
 	}
 
@@ -1617,13 +1837,18 @@ static struct opp_table *_update_opp_table_clk(struct device *dev,
 		 */
 		opp_table->clk_count = 1;
 
+		_opp_clock_end(opp_table);
 		dev_dbg(dev, "%s: Couldn't find clock: %d\n", __func__, ret);
 		return opp_table;
 	}
 
+	_opp_clock_end(opp_table);
 	dev_pm_opp_put_opp_table(opp_table);
 	dev_err_probe(dev, ret, "Couldn't find clock\n");
 
+	return ERR_PTR(ret);
+fail_table:
+	dev_pm_opp_put_opp_table(opp_table);
 	return ERR_PTR(ret);
 }
 
@@ -1761,6 +1986,8 @@ static void _opp_kref_release(struct kref *kref)
 {
 	struct dev_pm_opp *opp = container_of(kref, struct dev_pm_opp, kref);
 	struct opp_table *opp_table = opp->opp_table;
+	bool owned = opp->owned;
+	bool table_ref = opp->table_ref;
 
 	list_del(&opp->node);
 	mutex_unlock(&opp_table->lock);
@@ -1773,6 +2000,11 @@ static void _opp_kref_release(struct kref *kref)
 	_of_clear_opp(opp_table, opp);
 	opp_debug_remove_one(opp);
 	kfree(opp);
+	if (owned)
+		_opp_owned_end(opp_table);
+	/* Readers can outlive the creator; the entry owned the table until now. */
+	WARN_ON(!table_ref);
+	dev_pm_opp_put_opp_table(opp_table);
 }
 
 struct dev_pm_opp *dev_pm_opp_get(struct dev_pm_opp *opp)
@@ -1787,6 +2019,33 @@ void dev_pm_opp_put(struct dev_pm_opp *opp)
 	kref_put_mutex(&opp->kref, _opp_kref_release, &opp->opp_table->lock);
 }
 EXPORT_SYMBOL_GPL(dev_pm_opp_put);
+
+/**
+ * dev_pm_opp_remove_owned() - Consume a private OPP registration.
+ * @opp: The token returned by dev_pm_opp_add_owned(), not a lookup reference.
+ *
+ * The creator must serialize teardown and must not reuse the consumed token.
+ * Lookup references use dev_pm_opp_put() instead. Removal hides the entry but
+ * does not free it or its table while readers still hold references.
+ */
+void dev_pm_opp_remove_owned(struct dev_pm_opp *opp)
+{
+	if (IS_ERR_OR_NULL(opp) || !opp->owned)
+		return;
+
+	scoped_guard(mutex, &opp->opp_table->lock) {
+		if (opp->removed)
+			return;
+		opp->removed = true;
+		opp->available = false;
+		dev_pm_opp_get(opp);
+	}
+
+	/* Debugfs/notifier cleanup must run without the table mutex held. */
+	dev_pm_opp_put(opp);
+	dev_pm_opp_put(opp);
+}
+EXPORT_SYMBOL_GPL(dev_pm_opp_remove_owned);
 
 /**
  * dev_pm_opp_remove()  - Remove an OPP from OPP table
@@ -1811,7 +2070,17 @@ void dev_pm_opp_remove(struct device *dev, unsigned long freq)
 	scoped_guard(mutex, &opp_table->lock) {
 		list_for_each_entry(iter, &opp_table->opp_list, node) {
 			if (iter->rates[0] == freq) {
-				opp = iter;
+				/* A private entry is never removed through freq lookup. */
+				if (iter->owned) {
+					if (iter->removed)
+						continue;
+					return;
+				}
+				if (iter->removed)
+					continue;
+				iter->removed = true;
+				iter->available = false;
+				opp = dev_pm_opp_get(iter);
 				break;
 			}
 		}
@@ -1819,9 +2088,7 @@ void dev_pm_opp_remove(struct device *dev, unsigned long freq)
 
 	if (opp) {
 		dev_pm_opp_put(opp);
-
-		/* Drop the reference taken by dev_pm_opp_add() */
-		dev_pm_opp_put_opp_table(opp_table);
+		dev_pm_opp_put(opp);
 	} else {
 		dev_warn(dev, "%s: Couldn't find OPP with freq: %lu\n",
 			 __func__, freq);
@@ -1841,8 +2108,11 @@ static struct dev_pm_opp *_opp_get_next(struct opp_table *opp_table,
 		 * Refcount must be dropped only once for each OPP by OPP core,
 		 * do that with help of "removed" flag.
 		 */
-		if (!opp->removed && dynamic == opp->dynamic)
-			return opp;
+		if (opp->owned || opp->removed || dynamic != opp->dynamic)
+			continue;
+		opp->removed = true;
+		opp->available = false;
+		return dev_pm_opp_get(opp);
 	}
 
 	return NULL;
@@ -1858,13 +2128,24 @@ static void _opp_remove_all(struct opp_table *opp_table, bool dynamic)
 	struct dev_pm_opp *opp;
 
 	while ((opp = _opp_get_next(opp_table, dynamic))) {
-		opp->removed = true;
 		dev_pm_opp_put(opp);
-
-		/* Drop the references taken by dev_pm_opp_add() */
-		if (dynamic)
-			dev_pm_opp_put_opp_table(opp_table);
+		dev_pm_opp_put(opp);
 	}
+}
+
+/* Caller retains a table reference; providers/notifiers run without its lock. */
+void _opp_of_parse_end(struct opp_table *opp_table, bool success)
+{
+	/* Keep the reservation through rollback, including final REMOVE notifiers. */
+	if (!success)
+		_opp_remove_all(opp_table, false);
+
+	scoped_guard(mutex, &opp_table->lock) {
+		if (success)
+			opp_table->parsed_static_opps = 1;
+		opp_table->of_parse_active = false;
+	}
+	_opp_config_drain(opp_table);
 }
 
 bool _opp_remove_all_static(struct opp_table *opp_table)
@@ -1875,9 +2156,11 @@ bool _opp_remove_all_static(struct opp_table *opp_table)
 
 		if (--opp_table->parsed_static_opps)
 			return true;
+		/* Exclude a fresh parse while the last registration is retired. */
+		opp_table->of_parse_active = true;
 	}
 
-	_opp_remove_all(opp_table, false);
+	_opp_of_parse_end(opp_table, false);
 	return true;
 }
 
@@ -2026,6 +2309,14 @@ static int _opp_is_duplicate(struct device *dev, struct dev_pm_opp *new_opp,
 	 * loop.
 	 */
 	list_for_each_entry(opp, &opp_table->opp_list, node) {
+		/* A removed entry may still be alive for its readers. */
+		if (opp->removed)
+			continue;
+		/* An owned frequency cannot be adopted through duplicate success. */
+		if ((opp->owned || new_opp->owned) &&
+		    !_opp_compare_rate(opp_table, new_opp, opp))
+			return -EEXIST;
+
 		opp_cmp = _opp_compare_key(opp_table, new_opp, opp);
 		if (opp_cmp > 0) {
 			*head = &opp->node;
@@ -2089,7 +2380,13 @@ int _opp_add(struct device *dev, struct dev_pm_opp *new_opp,
 
 		list_add(&new_opp->node, head);
 		new_opp->opp_table = opp_table;
+		new_opp->table_ref = true;
+		/* Dynamic/owned entries adopt the registration's table reference. */
+		if (!new_opp->dynamic)
+			dev_pm_opp_get_opp_table_ref(opp_table);
 		kref_init(&new_opp->kref);
+		/* Publication reference: callers release it after the ADD event. */
+		dev_pm_opp_get(new_opp);
 	}
 
 	opp_debug_create_one(new_opp, opp_table);
@@ -2106,6 +2403,48 @@ int _opp_add(struct device *dev, struct dev_pm_opp *new_opp,
 
 	_required_opps_available(new_opp, opp_table->required_opp_count);
 
+	return 0;
+}
+
+/*
+ * Preserve the insertion result for callers managing per-entry table refs.
+ * Only _opp_add()'s identical, available duplicate is reported as -EBUSY.
+ */
+static int _opp_add_v1_raw(struct opp_table *opp_table, struct device *dev,
+			   struct dev_pm_opp_data *data, bool dynamic)
+{
+	struct dev_pm_opp *new_opp;
+	unsigned long tol, u_volt = data->u_volt;
+	int ret;
+
+	if (!assert_single_clk(opp_table, 0))
+		return -EINVAL;
+
+	new_opp = _opp_allocate(opp_table);
+	if (!new_opp)
+		return -ENOMEM;
+
+	/* populate the opp table */
+	new_opp->rates[0] = data->freq;
+	new_opp->level = data->level;
+	new_opp->turbo = data->turbo;
+	tol = u_volt * opp_table->voltage_tolerance_v1 / 100;
+	new_opp->supplies[0].u_volt = u_volt;
+	new_opp->supplies[0].u_volt_min = u_volt - tol;
+	new_opp->supplies[0].u_volt_max = u_volt + tol;
+	new_opp->available = true;
+	new_opp->dynamic = dynamic;
+
+	ret = _opp_add(dev, new_opp, opp_table);
+	if (ret) {
+		_opp_free(new_opp);
+		return ret;
+	}
+
+	/* The notifier may retire the inserted entry before this returns. */
+	blocking_notifier_call_chain(&opp_table->head, OPP_EVENT_ADD, new_opp);
+	/* Drop the publication reference retained by _opp_add(). */
+	dev_pm_opp_put(new_opp);
 	return 0;
 }
 
@@ -2133,47 +2472,10 @@ int _opp_add(struct device *dev, struct dev_pm_opp *new_opp,
 int _opp_add_v1(struct opp_table *opp_table, struct device *dev,
 		struct dev_pm_opp_data *data, bool dynamic)
 {
-	struct dev_pm_opp *new_opp;
-	unsigned long tol, u_volt = data->u_volt;
-	int ret;
+	int ret = _opp_add_v1_raw(opp_table, dev, data, dynamic);
 
-	if (!assert_single_clk(opp_table, 0))
-		return -EINVAL;
-
-	new_opp = _opp_allocate(opp_table);
-	if (!new_opp)
-		return -ENOMEM;
-
-	/* populate the opp table */
-	new_opp->rates[0] = data->freq;
-	new_opp->level = data->level;
-	new_opp->turbo = data->turbo;
-	tol = u_volt * opp_table->voltage_tolerance_v1 / 100;
-	new_opp->supplies[0].u_volt = u_volt;
-	new_opp->supplies[0].u_volt_min = u_volt - tol;
-	new_opp->supplies[0].u_volt_max = u_volt + tol;
-	new_opp->available = true;
-	new_opp->dynamic = dynamic;
-
-	ret = _opp_add(dev, new_opp, opp_table);
-	if (ret) {
-		/* Don't return error for duplicate OPPs */
-		if (ret == -EBUSY)
-			ret = 0;
-		goto free_opp;
-	}
-
-	/*
-	 * Notify the changes in the availability of the operable
-	 * frequency/voltage list.
-	 */
-	blocking_notifier_call_chain(&opp_table->head, OPP_EVENT_ADD, new_opp);
-	return 0;
-
-free_opp:
-	_opp_free(new_opp);
-
-	return ret;
+	/* Static v1 callers retain their historical duplicate-success contract. */
+	return ret == -EBUSY ? 0 : ret;
 }
 
 /*
@@ -2522,6 +2824,40 @@ static void _opp_clear_config(struct opp_config_data *data)
 	kfree(data);
 }
 
+/* Every caller owns a table reference. Never wait on a reentrant callback. */
+static void _opp_config_drain(struct opp_table *opp_table)
+{
+	struct opp_config_data *data;
+
+	scoped_guard(mutex, &opp_table->lock) {
+		if (opp_table->config_active || opp_table->owned_users ||
+		    opp_table->of_parse_active || opp_table->icc_config_active ||
+		    opp_table->scaling_active || opp_table->clock_config_active ||
+		    opp_table->dynamic_users || list_empty(&opp_table->config_pending))
+			return;
+		opp_table->config_active = true;
+	}
+
+	/* Cleanup may drop the last queued config reference or enqueue more. */
+	dev_pm_opp_get_opp_table_ref(opp_table);
+	for (;;) {
+		data = NULL;
+		scoped_guard(mutex, &opp_table->lock) {
+			if (list_empty(&opp_table->config_pending)) {
+				opp_table->config_active = false;
+			} else {
+				data = list_first_entry(&opp_table->config_pending,
+							struct opp_config_data, node);
+				list_del(&data->node);
+			}
+		}
+		if (!data)
+			break;
+		_opp_clear_config(data);
+	}
+	dev_pm_opp_put_opp_table(opp_table);
+}
+
 /**
  * dev_pm_opp_set_config() - Set OPP configuration for the device.
  * @dev: Device for which configuration is being set.
@@ -2558,12 +2894,12 @@ int dev_pm_opp_set_config(struct device *dev, struct dev_pm_opp_config *config)
 
 	data->opp_table = opp_table;
 	data->flags = 0;
+	INIT_LIST_HEAD(&data->node);
 
-	/* This should be called before OPPs are initialized */
-	if (WARN_ON(!list_empty(&opp_table->opp_list))) {
-		ret = -EBUSY;
-		goto err;
-	}
+	ret = _opp_config_begin(opp_table);
+	if (ret)
+		goto err_data;
+	dev_pm_opp_get_opp_table_ref(opp_table);
 
 	/* Configure clocks */
 	if (config->clk_names) {
@@ -2634,10 +2970,18 @@ int dev_pm_opp_set_config(struct device *dev, struct dev_pm_opp_config *config)
 	if (ret)
 		goto err;
 
+	_opp_config_end(opp_table);
+	dev_pm_opp_put_opp_table(opp_table);
 	return id;
 
 err:
 	_opp_clear_config(data);
+	_opp_config_end(opp_table);
+	dev_pm_opp_put_opp_table(opp_table);
+	return ret;
+err_data:
+	dev_pm_opp_put_opp_table(opp_table);
+	kfree(data);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(dev_pm_opp_set_config);
@@ -2658,6 +3002,7 @@ EXPORT_SYMBOL_GPL(dev_pm_opp_set_config);
 void dev_pm_opp_clear_config(int token)
 {
 	struct opp_config_data *data;
+	struct opp_table *opp_table;
 
 	/*
 	 * This lets the callers call this unconditionally and keep their code
@@ -2670,7 +3015,13 @@ void dev_pm_opp_clear_config(int token)
 	if (WARN_ON(!data))
 		return;
 
-	_opp_clear_config(data);
+	opp_table = data->opp_table;
+	/* Another ticket end may drain our record as soon as it is queued. */
+	dev_pm_opp_get_opp_table_ref(opp_table);
+	scoped_guard(mutex, &opp_table->lock)
+		list_add_tail(&data->node, &opp_table->config_pending);
+	_opp_config_drain(opp_table);
+	dev_pm_opp_put_opp_table(opp_table);
 }
 EXPORT_SYMBOL_GPL(dev_pm_opp_clear_config);
 
@@ -2808,6 +3159,8 @@ int dev_pm_opp_xlate_performance_state(struct opp_table *src_table,
 	guard(mutex)(&src_table->lock);
 
 	list_for_each_entry(opp, &src_table->opp_list, node) {
+		if (opp->removed)
+			continue;
 		if (opp->level == pstate)
 			return opp->required_opps[i]->level;
 	}
@@ -2843,16 +3196,88 @@ int dev_pm_opp_add_dynamic(struct device *dev, struct dev_pm_opp_data *data)
 	if (IS_ERR(opp_table))
 		return PTR_ERR(opp_table);
 
-	/* Fix regulator count for dynamic OPPs */
-	opp_table->regulator_count = 1;
-
-	ret = _opp_add_v1(opp_table, dev, data, true);
+	ret = _opp_dynamic_begin(opp_table);
 	if (ret)
-		dev_pm_opp_put_opp_table(opp_table);
+		goto fail_table;
+	/* ADD notifiers may consume the entry's registration table reference. */
+	dev_pm_opp_get_opp_table_ref(opp_table);
 
+	ret = _opp_add_v1_raw(opp_table, dev, data, true);
+	_opp_dynamic_end(opp_table);
+	dev_pm_opp_put_opp_table(opp_table);
+	if (!ret)
+		return 0;
+
+	/* No entry was inserted: release the unused registration reference. */
+	dev_pm_opp_put_opp_table(opp_table);
+	return ret == -EBUSY ? 0 : ret;
+
+fail_table:
+	dev_pm_opp_put_opp_table(opp_table);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(dev_pm_opp_add_dynamic);
+
+/**
+ * dev_pm_opp_add_owned() - Add a private zero-voltage dynamic OPP.
+ * @dev: Device whose OPP table receives the entry.
+ * @freq: Nonzero single-clock frequency in Hz.
+ *
+ * This restricted API is for manually managed clocks without regulators,
+ * interconnect paths or required OPPs. Table configuration must be stable.
+ * Core scaling is excluded until final release, including insertion and all
+ * deferred readers. Tables with an active/past core scaling context fail
+ * closed; this API does not clear current_opp or change hardware state.
+ * Duplicate frequencies, including disabled entries and other levels, fail
+ * atomically under the insertion mutex. The returned token owns registration;
+ * release it with dev_pm_opp_remove_owned(), never dev_pm_opp_put().
+ */
+struct dev_pm_opp *dev_pm_opp_add_owned(struct device *dev, unsigned long freq)
+{
+	struct opp_table *opp_table;
+	struct dev_pm_opp *opp;
+	int ret;
+
+	if (!dev || !freq)
+		return ERR_PTR(-EINVAL);
+	opp_table = _add_opp_table(dev, true);
+	if (IS_ERR(opp_table))
+		return ERR_CAST(opp_table);
+	ret = _opp_owned_begin(opp_table);
+	if (ret)
+		goto fail_table;
+	ret = -EOPNOTSUPP;
+	if (!assert_single_clk(opp_table, 0) || opp_table->regulators ||
+	    opp_table->path_count || opp_table->required_opp_count ||
+	    lazy_linking_pending(opp_table))
+		goto fail_owned;
+	opp = _opp_allocate(opp_table);
+	if (!opp) {
+		ret = -ENOMEM;
+		goto fail_owned;
+	}
+	opp->rates[0] = freq;
+	opp->available = true;
+	opp->dynamic = true;
+	opp->owned = true;
+	ret = _opp_add(dev, opp, opp_table);
+	if (ret) {
+		_opp_free(opp);
+		goto fail_owned;
+	}
+	/* The table reference is released only with the last OPP reference. */
+	blocking_notifier_call_chain(&opp_table->head, OPP_EVENT_ADD, opp);
+	/* Drop the publication reference retained by _opp_add(). */
+	dev_pm_opp_put(opp);
+	return opp;
+
+fail_owned:
+	_opp_owned_end(opp_table);
+fail_table:
+	dev_pm_opp_put_opp_table(opp_table);
+	return ERR_PTR(ret);
+}
+EXPORT_SYMBOL_GPL(dev_pm_opp_add_owned);
 
 /**
  * _opp_set_availability() - helper to set the availability of an opp
@@ -2889,6 +3314,8 @@ static int _opp_set_availability(struct device *dev, unsigned long freq,
 		/* Do we have the frequency? */
 		list_for_each_entry(tmp_opp, &opp_table->opp_list, node) {
 			if (tmp_opp->rates[0] == freq) {
+				if (tmp_opp->removed)
+					continue;
 				opp = dev_pm_opp_get(tmp_opp);
 
 				/* Is update really needed? */
@@ -2951,6 +3378,8 @@ int dev_pm_opp_adjust_voltage(struct device *dev, unsigned long freq,
 	scoped_guard(mutex, &opp_table->lock) {
 		/* Do we have the frequency? */
 		list_for_each_entry(tmp_opp, &opp_table->opp_list, node) {
+			if (tmp_opp->removed)
+				continue;
 			if (tmp_opp->rates[0] == freq) {
 				opp = dev_pm_opp_get(tmp_opp);
 

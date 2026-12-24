@@ -65,7 +65,9 @@ tegra_plane_atomic_duplicate_state(struct drm_plane *plane)
 	copy->swap = state->swap;
 	copy->reflect_x = state->reflect_x;
 	copy->reflect_y = state->reflect_y;
+	copy->scan_column = state->scan_column;
 	copy->opaque = state->opaque;
+	copy->blend_bypass = state->blend_bypass;
 	copy->total_peak_memory_bandwidth = state->total_peak_memory_bandwidth;
 	copy->peak_memory_bandwidth = state->peak_memory_bandwidth;
 	copy->avg_memory_bandwidth = state->avg_memory_bandwidth;
@@ -121,7 +123,16 @@ static bool tegra_plane_format_mod_supported(struct drm_plane *plane,
 		}
 	}
 
-	if (info->num_planes == 1)
+	/*
+	 * The DC window can fetch planar YUV (3-plane) from block-linear
+	 * memory as long as every plane stride is 64-byte aligned (TRM
+	 * 21.4.1; tegra_fb_create() validates it).  The vendor VDE output
+	 * surface is I420 in 16Bx2 one-GOB blocks with strides
+	 * 1280/640/640 (Y/U/V), so the plane is usable for zero-copy
+	 * scanout.  Cursor planes keep the strict one-plane rule: they
+	 * have a fixed 64x64 layout and no planar YUV variants.
+	 */
+	if (info->num_planes <= 3 && plane->type != DRM_PLANE_TYPE_CURSOR)
 		return true;
 
 	return false;
@@ -266,8 +277,15 @@ static int tegra_plane_calculate_memory_bandwidth(struct drm_plane_state *state)
 		bpp += bpp_plane;
 	}
 
-	/* average bandwidth in kbytes/sec */
-	avg_bandwidth  = min(src_w, dst_w) * min(src_h, dst_h);
+	/*
+	 * With SCAN_COLUMN the memfetch unit walks the source columns, so
+	 * the pre-rotation source height is scaled to the destination width
+	 * and the source width to the destination height.
+	 */
+	if (tegra_state->scan_column)
+		avg_bandwidth = min(src_h, dst_w) * min(src_w, dst_h);
+	else
+		avg_bandwidth = min(src_w, dst_w) * min(src_h, dst_h);
 	avg_bandwidth *= drm_mode_vrefresh(&crtc_state->adjusted_mode);
 	avg_bandwidth  = DIV_ROUND_UP(avg_bandwidth * bpp, 8) + 999;
 	do_div(avg_bandwidth, 1000);

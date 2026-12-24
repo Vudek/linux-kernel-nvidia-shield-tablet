@@ -80,7 +80,7 @@ static struct dev_pm_opp *_find_opp_of_np(struct opp_table *opp_table,
 	guard(mutex)(&opp_table->lock);
 
 	list_for_each_entry(opp, &opp_table->opp_list, node) {
-		if (opp->np == opp_np)
+		if (!opp->removed && opp->np == opp_np)
 			return dev_pm_opp_get(opp);
 	}
 
@@ -442,36 +442,48 @@ static int _bandwidth_supported(struct device *dev, struct opp_table *opp_table)
 int dev_pm_opp_of_find_icc_paths(struct device *dev,
 				 struct opp_table *opp_table)
 {
-	struct device_node *np __free(device_node) = of_node_get(dev->of_node);
+	struct device_node *np __free(device_node) = NULL;
 	int ret, i, count, num_paths;
 	struct icc_path **paths;
 
+	/* Caller owns the table, including during unpublished construction. */
+	if (opp_table) {
+		ret = _opp_icc_begin(opp_table);
+		if (ret)
+			return ret < 0 ? ret : 0;
+	}
+	np = of_node_get(dev->of_node);
 	ret = _bandwidth_supported(dev, opp_table);
 	if (ret == -EINVAL)
-		return 0; /* Empty OPP table is a valid corner-case, let's not fail */
-	else if (ret <= 0)
-		return ret;
+		ret = 0; /* An empty OPP table remains a valid corner-case. */
+	if (ret <= 0)
+		goto out;
 
-	if (!np)
-		return 0;
+	if (!np) {
+		ret = 0;
+		goto out;
+	}
 
 	ret = 0;
 
 	count = of_count_phandle_with_args(np, "interconnects",
 					   "#interconnect-cells");
 	if (count < 0)
-		return 0;
+		goto out;
 
 	/* two phandles when #interconnect-cells = <1> */
 	if (count % 2) {
 		dev_err(dev, "%s: Invalid interconnects values\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	num_paths = count / 2;
 	paths = kzalloc_objs(*paths, num_paths);
-	if (!paths)
-		return -ENOMEM;
+	if (!paths) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	for (i = 0; i < num_paths; i++) {
 		paths[i] = of_icc_get_by_index(dev, i);
@@ -482,8 +494,7 @@ int dev_pm_opp_of_find_icc_paths(struct device *dev,
 	}
 
 	if (opp_table) {
-		opp_table->paths = paths;
-		opp_table->path_count = num_paths;
+		_opp_icc_end(opp_table, paths, num_paths);
 		return 0;
 	}
 
@@ -493,6 +504,9 @@ err:
 
 	kfree(paths);
 
+out:
+	if (opp_table)
+		_opp_icc_end(opp_table, NULL, 0);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(dev_pm_opp_of_find_icc_paths);
@@ -852,7 +866,8 @@ static int _read_opp_key(struct dev_pm_opp *new_opp,
  *
  * Return:
  * Valid OPP pointer:
- *		On success
+ *		On success, with the publication reference retained by _opp_add().
+ *		The caller must release it with dev_pm_opp_put().
  * NULL:
  *		Duplicate OPPs (both freq and volt are same) and opp->available
  *		OR if the OPP is not supported by hardware.
@@ -960,15 +975,9 @@ static int _of_add_opp_table_v2(struct device *dev, struct opp_table *opp_table)
 	int ret, count = 0;
 	struct dev_pm_opp *opp;
 
-	/* OPP table is already initialized for the device */
-	scoped_guard(mutex, &opp_table->lock) {
-		if (opp_table->parsed_static_opps) {
-			opp_table->parsed_static_opps++;
-			return 0;
-		}
-
-		opp_table->parsed_static_opps = 1;
-	}
+	ret = _opp_of_parse_begin(opp_table);
+	if (ret)
+		return ret < 0 ? ret : 0;
 
 	/* We have opp-table node now, iterate over it and add OPPs */
 	for_each_available_child_of_node_scoped(opp_table->np, np) {
@@ -980,6 +989,8 @@ static int _of_add_opp_table_v2(struct device *dev, struct opp_table *opp_table)
 			goto remove_static_opp;
 		} else if (opp) {
 			count++;
+			/* ADD notifiers may have retired the registration already. */
+			dev_pm_opp_put(opp);
 		}
 	}
 
@@ -992,10 +1003,11 @@ static int _of_add_opp_table_v2(struct device *dev, struct opp_table *opp_table)
 
 	lazy_link_required_opp_table(opp_table);
 
+	_opp_of_parse_end(opp_table, true);
 	return 0;
 
 remove_static_opp:
-	_opp_remove_all_static(opp_table);
+	_opp_of_parse_end(opp_table, false);
 
 	return ret;
 }
@@ -1007,14 +1019,9 @@ static int _of_add_opp_table_v1(struct device *dev, struct opp_table *opp_table)
 	const __be32 *val;
 	int nr, ret = 0;
 
-	scoped_guard(mutex, &opp_table->lock) {
-		if (opp_table->parsed_static_opps) {
-			opp_table->parsed_static_opps++;
-			return 0;
-		}
-
-		opp_table->parsed_static_opps = 1;
-	}
+	ret = _opp_of_parse_begin(opp_table);
+	if (ret)
+		return ret < 0 ? ret : 0;
 
 	prop = of_find_property(dev->of_node, "operating-points", NULL);
 	if (!prop) {
@@ -1055,10 +1062,11 @@ static int _of_add_opp_table_v1(struct device *dev, struct opp_table *opp_table)
 		nr -= 2;
 	}
 
+	_opp_of_parse_end(opp_table, true);
 	return 0;
 
 remove_static_opp:
-	_opp_remove_all_static(opp_table);
+	_opp_of_parse_end(opp_table, false);
 
 	return ret;
 }

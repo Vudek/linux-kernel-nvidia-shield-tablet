@@ -494,6 +494,12 @@ static struct tegra_bo *tegra_bo_import(struct drm_device *drm,
 	get_dma_buf(buf);
 	bo->dma_buf = buf;
 
+	/*
+	 * Share the exporter's reservation object, as drm_gem_prime_import()
+	 * does, so that page flips wait for the exporter's rendering.
+	 */
+	bo->gem.resv = buf->resv;
+
 	return bo;
 
 detach:

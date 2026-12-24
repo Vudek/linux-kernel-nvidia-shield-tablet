@@ -52,10 +52,14 @@ struct tegra_plane_state {
 
 	bool reflect_x;
 	bool reflect_y;
+	bool scan_column;
 
 	/* used for legacy blending support only */
 	struct tegra_plane_legacy_blending_state blending[2];
 	bool opaque;
+
+	/* non-legacy window blending: opaque and no visible overlap above */
+	bool blend_bypass;
 
 	/* bandwidths are in ICC units, i.e. kbytes/sec */
 	u32 total_peak_memory_bandwidth;

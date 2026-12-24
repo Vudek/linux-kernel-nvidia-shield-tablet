@@ -39,6 +39,7 @@ extern struct list_head opp_tables;
 /**
  * struct opp_config_data - data for set config operations
  * @opp_table: OPP table
+ * @node: Pending void-release cleanup, retaining the config table reference.
  * @flags: OPP config flags
  * @required_dev_index: The position in the array of required_devs
  *
@@ -47,6 +48,7 @@ extern struct list_head opp_tables;
  */
 struct opp_config_data {
 	struct opp_table *opp_table;
+	struct list_head node;
 	unsigned int flags;
 	unsigned int required_dev_index;
 };
@@ -92,6 +94,9 @@ struct dev_pm_opp_icc_bw {
  * @turbo:	true if turbo (boost) OPP
  * @suspend:	true if suspend OPP
  * @removed:	flag indicating that OPP's reference is dropped by OPP core.
+ * @owned:	private dynamic entry; only its creator drops the registration.
+ * @table_ref:	entry owns a table reference until its final reference is put.
+ *		Set for every inserted entry, including static ones.
  * @rates:	Frequencies in hertz
  * @level:	Performance level
  * @supplies:	Power supplies voltage/current values
@@ -114,6 +119,8 @@ struct dev_pm_opp {
 	bool turbo;
 	bool suspend;
 	bool removed;
+	bool owned;
+	bool table_ref;
 	unsigned long *rates;
 	unsigned int level;
 
@@ -173,6 +180,14 @@ enum opp_table_access {
  * @shared_opp: OPP is shared between multiple devices.
  * @current_rate_single_clk: Currently configured frequency for single clk.
  * @current_opp: Currently configured OPP for the table.
+ * @owned_users: Owned registrations/insertion reservations, until final release.
+ * @scaling_active: Core scaling transaction, protected by lock.
+ * @clock_config_active: Automatic clock setup transaction, protected by lock.
+ * @dynamic_users: In-flight legacy dynamic additions, protected by lock.
+ * @of_parse_active: OF parse/rollback/final static removal, protected by lock.
+ * @icc_config_active: ICC discovery/publication transaction, protected by lock.
+ * @config_active: Config set/cleanup transaction, protected by lock.
+ * @config_pending: Consumed config records awaiting safe cleanup under lock.
  * @suspend_opp: Pointer to OPP to be used during device suspend.
  * @required_opp_tables: List of device OPP tables that are required by OPPs in
  *		this table.
@@ -222,6 +237,14 @@ struct opp_table {
 	enum opp_table_access shared_opp;
 	unsigned long current_rate_single_clk;
 	struct dev_pm_opp *current_opp;
+	unsigned int owned_users;
+	bool scaling_active;
+	bool clock_config_active;
+	unsigned int dynamic_users;
+	bool of_parse_active;
+	bool icc_config_active;
+	bool config_active;
+	struct list_head config_pending;
 	struct dev_pm_opp *suspend_opp;
 
 	struct opp_table **required_opp_tables;
@@ -250,6 +273,11 @@ struct opp_table {
 };
 
 /* Routines internal to opp core */
+int _opp_of_parse_begin(struct opp_table *opp_table);
+int _opp_icc_begin(struct opp_table *opp_table);
+void _opp_icc_end(struct opp_table *opp_table, struct icc_path **paths,
+		  unsigned int count);
+void _opp_of_parse_end(struct opp_table *opp_table, bool success);
 bool _opp_remove_all_static(struct opp_table *opp_table);
 int _get_opp_count(struct opp_table *opp_table);
 struct opp_table *_find_opp_table(struct device *dev);

@@ -7,6 +7,7 @@
  */
 
 #include <linux/iopoll.h>
+#include <linux/interrupt.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
@@ -37,6 +38,12 @@ struct tegra_vde_h264_decoder_ctx {
 	unsigned int pic_order_present_flag;
 	unsigned int num_ref_idx_l0_active_minus1;
 	unsigned int num_ref_idx_l1_active_minus1;
+	unsigned int entropy_coding_mode;
+	unsigned int transform_8x8_mode;
+	unsigned int weighted_pred;
+	unsigned int weighted_bipred;
+	unsigned int nal_ref_idc;
+	unsigned int slice_type;
 };
 
 struct h264_reflists {
@@ -139,9 +146,15 @@ static int tegra_vde_wait_bsev(struct tegra_vde *vde, bool wait_dma)
 	return 0;
 }
 
+static bool tegra_vde_dbg_dump;
+module_param_named(dbg_dump, tegra_vde_dbg_dump, bool, 0644);
+
 static int tegra_vde_push_to_bsev_icmdqueue(struct tegra_vde *vde,
 					    u32 value, bool wait_dma)
 {
+	if (tegra_vde_dbg_dump)
+		dev_info(vde->dev, "ICMD %08x wait=%d\n", value, wait_dma);
+
 	tegra_vde_writel(vde, value, vde->bsev, ICMDQUE_WR);
 
 	return tegra_vde_wait_bsev(vde, wait_dma);
@@ -158,7 +171,12 @@ static void tegra_vde_setup_frameid(struct tegra_vde *vde,
 	u32 value1 = frame ? ((frame->luma_atoms_pitch << 16) | mbs_height) : 0;
 	u32 value2 = frame ? ((frame->chroma_atoms_pitch << 6) | 1) : 0;
 
-	tegra_vde_writel(vde, y_addr  >> 8, vde->frameid, 0x000 + frameid * 4);
+	/* T124's frame table uses the progressive/interlace-capable encoding. */
+	u32 address = y_addr >> 8;
+
+	if (vde->soc->supports_block_linear)
+		address |= BIT(31);
+	tegra_vde_writel(vde, address, vde->frameid, 0x000 + frameid * 4);
 	tegra_vde_writel(vde, cb_addr >> 8, vde->frameid, 0x100 + frameid * 4);
 	tegra_vde_writel(vde, cr_addr >> 8, vde->frameid, 0x180 + frameid * 4);
 	tegra_vde_writel(vde, value1,       vde->frameid, 0x080 + frameid * 4);
@@ -301,10 +319,24 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	tegra_vde_writel(vde, 0x00000000, vde->bsev, 0x98);
 	tegra_vde_writel(vde, 0x00000060, vde->bsev, 0x9C);
 
-	memset(vde->iram + 128, 0, macroblocks_nb / 2);
+	/* The existing BSEV upload covers 4080 bytes. Keep the candidate within
+	 * 1920x1088 and initialize that entire no-FMO map before each decode.
+	 */
+	memset(vde->iram + 128, 0, vde->soc->supports_block_linear ?
+	       4080 : macroblocks_nb / 2);
 
 	tegra_setup_frameidx(vde, dpb_frames, ctx->dpb_frames_nb,
 			     ctx->pic_width_in_mbs, ctx->pic_height_in_mbs);
+
+	if (tegra_vde_dbg_dump) {
+		int _i;
+		dev_info(vde->dev, "IRAM lists=%llx bitstream=%llx\n",
+			 (unsigned long long)vde->iram_lists_addr,
+			 (unsigned long long)bitstream_data_addr);
+		for (_i = 0; _i < 0x80; _i += 4)
+			dev_info(vde->dev, "IRAM[%02x]=%08x\n", _i,
+				 vde->iram[_i / 4]);
+	}
 
 	tegra_vde_setup_iram_tables(vde, dpb_frames,
 				    ctx->dpb_frames_nb - 1,
@@ -323,6 +355,12 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	vde->bitstream_data_addr = bitstream_data_addr;
 
 	value = ctx->pic_width_in_mbs << 11 | ctx->pic_height_in_mbs << 3;
+	/*
+	 * Always use the normal selector (1<<25): the vendor 8x8 path
+	 * (2<<25) needs vendor-only state and corrupts Cr; on the mainline
+	 * path selector 1 is bit-exact for 8x8 too (vde.md 11.14).
+	 */
+	value |= 1 << 25;
 
 	tegra_vde_writel(vde, value, vde->bsev, 0x88);
 
@@ -361,17 +399,28 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x10);
 
-	value = !ctx->baseline_profile << 17;
+	/*
+	 * Selector 1 (bit17) also for 8x8. The vendor's iVar4=2 (bit18)
+	 * needs vendor-only state and corrupts Cr; bit17 is bit-exact.
+	 */
+	value = (ctx->transform_8x8_mode || !ctx->baseline_profile) << 17;
 	value |= ctx->level_idc << 13;
 	value |= ctx->log2_max_pic_order_cnt_lsb << 7;
 	value |= ctx->pic_order_cnt_type << 5;
 	value |= ctx->log2_max_frame_num;
+	/*
+	 * Firmware SPS parser FUN_00009998 stores direct_8x8_inference_flag at
+	 * ctx+0x146 and FUN_00001894 packs it into SXE+0x40 bit23.
+	 */
+	value |= !!ctx->direct_8x8_inference_flag << 23;
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x40);
 
 	value = ctx->pic_init_qp << 25;
 	value |= !!(ctx->deblocking_filter_control_present_flag) << 2;
 	value |= !!ctx->pic_order_present_flag;
+	/* transform_8x8 (PPS[0x10]) also lands in SXE+0x44 bit6 per firmware */
+	value |= ctx->transform_8x8_mode << 6;
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x44);
 
@@ -379,8 +428,13 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value |= ctx->num_ref_idx_l0_active_minus1 << 5;
 	value |= ctx->num_ref_idx_l1_active_minus1 << 10;
 	value |= !!ctx->constrained_intra_pred_flag << 15;
+	value |= ctx->entropy_coding_mode << 20;
+	value |= ctx->transform_8x8_mode << 21;
+	value |= ctx->weighted_pred << 17;
+	value |= ctx->weighted_bipred << 18;
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x48);
+	tegra_vde_writel(vde, ctx->entropy_coding_mode | (ctx->transform_8x8_mode << 3), vde->bsev, 0xA4);
 
 	value = 0x0C000000;
 	value |= !!(dpb_frames[0].flags & FLAG_B_FRAME) << 24;
@@ -454,6 +508,13 @@ static void tegra_vde_decode_frame(struct tegra_vde *vde,
 				   unsigned int macroblocks_nb)
 {
 	reinit_completion(&vde->decode_completion);
+	if (vde->soc->supports_block_linear) {
+		/* Context reset is complete and clocks are on. Clear any old
+		 * completion before unmasking the level-triggered sync IRQ.
+		 */
+		tegra_vde_set_bits(vde, 0, vde->frameid, 0x208);
+		enable_irq(vde->irq);
+	}
 
 	tegra_vde_writel(vde, 0x00000001, vde->bsev, 0x8C);
 	tegra_vde_writel(vde, 0x20000000 | (macroblocks_nb - 1),
@@ -564,6 +625,11 @@ static int tegra_vde_decode_begin(struct tegra_vde *vde,
 		goto put_runtime_pm;
 	}
 
+	if (vde->soc->supports_block_linear) {
+		err = reset_control_reset(vde->rst_bsev);
+		if (err)
+			goto put_runtime_pm;
+	}
 	err = reset_control_deassert(vde->rst_mc);
 	if (err) {
 		dev_err(dev, "DEC start: Failed to deassert MC reset: %d\n",
@@ -585,6 +651,7 @@ static int tegra_vde_decode_begin(struct tegra_vde *vde,
 	return 0;
 
 put_runtime_pm:
+	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
 unlock:
@@ -597,6 +664,9 @@ static void tegra_vde_decode_abort(struct tegra_vde *vde)
 {
 	struct device *dev = vde->dev;
 	int err;
+
+	if (vde->soc->supports_block_linear)
+		disable_irq(vde->irq);
 
 	/*
 	 * At first reset memory client to avoid resetting VDE HW in the
@@ -611,9 +681,46 @@ static void tegra_vde_decode_abort(struct tegra_vde *vde)
 	if (err)
 		dev_err(dev, "DEC end: Failed to assert HW reset: %d\n", err);
 
+	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
 	mutex_unlock(&vde->lock);
+}
+
+static void tegra_vde_dump_regs(struct tegra_vde *vde, const char *tag)
+{
+	dev_info(vde->dev,
+		 "%s sxe: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n", tag,
+		 tegra_vde_readl(vde, vde->sxe, 0x00), tegra_vde_readl(vde, vde->sxe, 0x10),
+		 tegra_vde_readl(vde, vde->sxe, 0x40), tegra_vde_readl(vde, vde->sxe, 0x44),
+		 tegra_vde_readl(vde, vde->sxe, 0x48), tegra_vde_readl(vde, vde->sxe, 0x4c),
+		 tegra_vde_readl(vde, vde->sxe, 0x68), tegra_vde_readl(vde, vde->sxe, 0x6c),
+		 tegra_vde_readl(vde, vde->sxe, 0x7c), tegra_vde_readl(vde, vde->sxe, 0xc8));
+	dev_info(vde->dev,
+		 "%s bsev: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n", tag,
+		 tegra_vde_readl(vde, vde->bsev, 0x08), tegra_vde_readl(vde, vde->bsev, 0x10),
+		 tegra_vde_readl(vde, vde->bsev, 0x14), tegra_vde_readl(vde, vde->bsev, 0x18),
+		 tegra_vde_readl(vde, vde->bsev, 0x28), tegra_vde_readl(vde, vde->bsev, 0x44),
+		 tegra_vde_readl(vde, vde->bsev, 0x54), tegra_vde_readl(vde, vde->bsev, 0x80),
+		 tegra_vde_readl(vde, vde->bsev, 0x88), tegra_vde_readl(vde, vde->bsev, 0x8c),
+		 tegra_vde_readl(vde, vde->bsev, 0xa4));
+	dev_info(vde->dev,
+		 "%s sxe2: 0c=%08x 44=%08x 4c=%08x c8=%08x\n", tag,
+		 tegra_vde_readl(vde, vde->sxe, 0x0c), tegra_vde_readl(vde, vde->sxe, 0x44),
+		 tegra_vde_readl(vde, vde->sxe, 0x4c), tegra_vde_readl(vde, vde->sxe, 0xc8));
+	dev_info(vde->dev,
+		 "%s bsev2: 0c=%08x a0=%08x c0=%08x 104=%08x 108=%08x 10c=%08x 170=%08x\n", tag,
+		 tegra_vde_readl(vde, vde->bsev, 0x0c), tegra_vde_readl(vde, vde->bsev, 0xa0),
+		 tegra_vde_readl(vde, vde->bsev, 0xc0), tegra_vde_readl(vde, vde->bsev, 0x104),
+		 tegra_vde_readl(vde, vde->bsev, 0x108), tegra_vde_readl(vde, vde->bsev, 0x10c),
+		 tegra_vde_readl(vde, vde->bsev, 0x170));
+	dev_info(vde->dev,
+		 "%s mbe/vdma: %08x %08x %08x %08x | %08x %08x %08x %08x %08x\n", tag,
+		 tegra_vde_readl(vde, vde->mbe, 0x80), tegra_vde_readl(vde, vde->mbe, 0x84),
+		 tegra_vde_readl(vde, vde->mbe, 0x8c), tegra_vde_readl(vde, vde->mbe, 0x3c),
+		 tegra_vde_readl(vde, vde->vdma, 0x00), tegra_vde_readl(vde, vde->vdma, 0x04),
+		 tegra_vde_readl(vde, vde->vdma, 0x1c), tegra_vde_readl(vde, vde->vdma, 0x40),
+		 tegra_vde_readl(vde, vde->vdma, 0x4c));
 }
 
 static int tegra_vde_decode_end(struct tegra_vde *vde)
@@ -640,6 +747,9 @@ static int tegra_vde_decode_end(struct tegra_vde *vde)
 	} else {
 		ret = 0;
 	}
+
+	if (tegra_vde_dbg_dump)
+		tegra_vde_dump_regs(vde, time_left == 0 ? "TIMEOUT" : "OK");
 
 	tegra_vde_decode_abort(vde);
 
@@ -703,20 +813,37 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
 
 	lsize = h264->pic_width_in_mbs * 16 * h264->pic_height_in_mbs * 16;
 	csize = h264->pic_width_in_mbs *  8 * h264->pic_height_in_mbs *  8;
+	/* A padded linear pitch can hide an undersized capture geometry when
+	 * checking only width*height. Never let the tiled DMA cross a plane.
+	 */
+	if (vde->soc->supports_block_linear &&
+	    (h264->pic_width_in_mbs * 16 > pixfmt->width ||
+	     h264->pic_height_in_mbs * 16 > pixfmt->height))
+		return -EINVAL;
 	lstride = pixfmt->plane_fmt[0].bytesperline;
-	cstride = pixfmt->plane_fmt[1].bytesperline;
+	if (vde->soc->supports_block_linear &&
+	    pixfmt->pixelformat == V4L2_PIX_FMT_NV12) {
+		cstride = lstride / 2;
 
-	err = tegra_vde_validate_vb_size(ctx, vb, 0, lsize);
-	if (err)
-		return err;
+		err = tegra_vde_validate_vb_size(ctx, vb, 0,
+						 lsize + 2 * csize);
+		if (err)
+			return err;
+	} else {
+		cstride = pixfmt->plane_fmt[1].bytesperline;
 
-	err = tegra_vde_validate_vb_size(ctx, vb, 1, csize);
-	if (err)
-		return err;
+		err = tegra_vde_validate_vb_size(ctx, vb, 0, lsize);
+		if (err)
+			return err;
 
-	err = tegra_vde_validate_vb_size(ctx, vb, 2, csize);
-	if (err)
-		return err;
+		err = tegra_vde_validate_vb_size(ctx, vb, 1, csize);
+		if (err)
+			return err;
+
+		err = tegra_vde_validate_vb_size(ctx, vb, 2, csize);
+		if (err)
+			return err;
+	}
 
 	if (!tb->aux || tb->aux->size < csize) {
 		dev_err(dev, "Too small aux size %zd, should be at least %zu\n",
@@ -733,13 +860,28 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
 		frame_num = b->refs[ref_id].frame_num;
 	}
 
-	if (tb->b_frame)
+	/*
+	 * FLAG_B_FRAME only applies to the current picture. Reference B
+	 * pictures must keep bit25=1 in the IRAM reference table.
+	 */
+	if (id == 0 && tb->b_frame)
 		flags |= FLAG_B_FRAME;
 
 	vde->frames[id].flags = flags;
-	vde->frames[id].y_addr = tb->dma_addr[0];
-	vde->frames[id].cb_addr = tb->dma_addr[1];
-	vde->frames[id].cr_addr = tb->dma_addr[2];
+	if (vde->soc->supports_block_linear) {
+		unsigned int cb = pixfmt->pixelformat == V4L2_PIX_FMT_YVU420M ? 2 : 1;
+		unsigned int cr = 3 - cb;
+
+		if (!tb->tiled[0] || !tb->tiled[cb] || !tb->tiled[cr])
+			return -EINVAL;
+		vde->frames[id].y_addr = tb->tiled[0]->dma_addr;
+		vde->frames[id].cb_addr = tb->tiled[cb]->dma_addr;
+		vde->frames[id].cr_addr = tb->tiled[cr]->dma_addr;
+	} else {
+		vde->frames[id].y_addr = tb->dma_addr[0];
+		vde->frames[id].cb_addr = tb->dma_addr[1];
+		vde->frames[id].cr_addr = tb->dma_addr[2];
+	}
 	vde->frames[id].aux_addr = tb->aux->dma_addr;
 	vde->frames[id].frame_num = frame_num & 0x7fffff;
 	vde->frames[id].luma_atoms_pitch = lstride / VDE_ATOM;
@@ -870,9 +1012,20 @@ static int tegra_vde_h264_setup_context(struct tegra_ctx *ctx,
 	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_H264_SPS);
 	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_H264_PPS);
 
-	/* CABAC unsupported by hardware, requires software preprocessing */
-	if (h->pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE)
+	if (vde->soc->supports_block_linear && h->pps->num_slice_groups_minus1)
 		return -EOPNOTSUPP;
+
+	/* 8x8 transform: PPS[0x10] -> sxe+0x48 bit21, bsev+0xa4 bit3 */
+	if (h->pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE)
+		h264->transform_8x8_mode = 1;
+
+	/* CABAC: entropy flag goes to BSE+0xa4 and SXE+0x48 bit20 (from nvavp RE) */
+	if (h->pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE)
+		h264->entropy_coding_mode = 1;
+
+	if (h->pps->flags & V4L2_H264_PPS_FLAG_WEIGHTED_PRED)
+		h264->weighted_pred = 1;
+	h264->weighted_bipred = h->pps->weighted_bipred_idc & 3;
 
 	if (h->decode_params->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC)
 		return -EOPNOTSUPP;
@@ -903,6 +1056,18 @@ static int tegra_vde_h264_setup_context(struct tegra_ctx *ctx,
 	h264->num_ref_idx_l1_active_minus1	= h->pps->num_ref_idx_l1_default_active_minus1;
 	h264->chroma_qp_index_offset		= h->pps->chroma_qp_index_offset & 0x1f;
 	h264->pic_init_qp			= h->pps->pic_init_qp_minus26 + 26;
+	h264->nal_ref_idc			= h->decode_params->nal_ref_idc;
+
+	/*
+	 * FUN_00003714 stores the raw slice_type in BSEV+0x108 (bits 20+).
+	 * Raw values 5/6/7 mean "all slices are P/B/I".
+	 */
+	if (h->decode_params->flags & V4L2_H264_DECODE_PARAM_FLAG_BFRAME)
+		h264->slice_type = 6;
+	else if (h->decode_params->flags & V4L2_H264_DECODE_PARAM_FLAG_PFRAME)
+		h264->slice_type = 5;
+	else
+		h264->slice_type = 7;
 
 	err = tegra_vde_h264_setup_frames(ctx, h264);
 	if (err)

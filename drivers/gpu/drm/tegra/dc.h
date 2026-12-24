@@ -155,6 +155,8 @@ struct tegra_dc_window {
 	unsigned int zpos;
 	bool reflect_x;
 	bool reflect_y;
+	bool scan_column;
+	bool blend_bypass;
 
 	struct tegra_bo_tiling tiling;
 	u32 format;
@@ -588,9 +590,11 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define DC_WIN_WIN_OPTIONS			0x700
 #define H_DIRECTION  (1 <<  0)
 #define V_DIRECTION  (1 <<  2)
+#define SCAN_COLUMN  (1 <<  4)
 #define COLOR_EXPAND (1 <<  6)
 #define H_FILTER     (1 <<  8)
 #define V_FILTER     (1 << 10)
+#define V_FILTER_OPTIMIZE (1 << 12)
 #define CSC_ENABLE   (1 << 18)
 #define WIN_ENABLE   (1 << 30)
 
@@ -719,6 +723,15 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define DC_WINBUF_SURFACE_KIND_TILED	(1 << 0)
 #define DC_WINBUF_SURFACE_KIND_BLOCK	(2 << 0)
 #define DC_WINBUF_SURFACE_KIND_BLOCK_HEIGHT(x) (((x) & 0x7) << 4)
+
+#define DC_WINBUF_UFLOW_THRESHOLD		0x826
+#define DC_WINBUF_SPOOL_UP			0x827
+#define DC_WINBUF_SCALEFACTOR_THRESHOLD		0x828
+#define DC_WINBUF_LATENCY_THRESHOLD		0x829
+#define  LATENCY_THRESHOLD_ENABLE		(1 << 31)
+#define  LATENCY_THRESHOLD_SPOOLUP_ALLOW	(1 << 30)
+#define  LATENCY_THRESHOLD_SPOOLUP_DURATION(x)	(((x) & 0x1fff) << 16)
+#define  LATENCY_THRESHOLD_ATOMS(x)		((x) & 0xffff)
 
 #define DC_WINBUF_START_ADDR_HI			0x80d
 

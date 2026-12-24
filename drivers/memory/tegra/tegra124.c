@@ -5,6 +5,8 @@
 
 #include <linux/of.h>
 #include <linux/device.h>
+#include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 
 #include <dt-bindings/memory/tegra124-mc.h>
@@ -1145,9 +1147,215 @@ static const struct tegra_mc_reset tegra124_mc_resets[] = {
 	TEGRA124_MC_RESET(GPU,       0x970, 0x974,  2),
 };
 
+/*
+ * Display PTSA/DDA (Priority Tier Snap Arbiter) programming.
+ *
+ * The TRM describes PTSA as the per-ring bandwidth guarantee ("DDA") for
+ * the isochronous ring1 clients (display and camera) and says the display
+ * rate is normally programmed dynamically.  The public TRM does not
+ * document the Tegra124 register layout, so the offsets and the
+ * fixed-point model below come from the vendor Linux 3.10 BSP
+ * (arch/arm/mach-tegra/tegra12x_la.c, GPL-2.0):
+ * t12x_calc_disp_and_camera_ptsa(), t12x_update_display_ptsa_rate() and
+ * fraction2dda_fp().
+ *
+ * Only the display ring rate/min/max registers are written here.  The
+ * non-display PTSA groups, PTSA_GRANT_DECREMENT and DIS_EXTRA_SNAP_LEVELS
+ * are left to the bootloader: the kernel never resets the MC and never
+ * rewrites those registers, so the BCT-programmed values persist.
+ */
+#define MC_DIS_PTSA_RATE			0x41c
+#define MC_DIS_PTSA_MIN				0x420
+#define MC_DIS_PTSA_MAX				0x424
+#define MC_DISB_PTSA_RATE			0x428
+#define MC_DISB_PTSA_MIN			0x42c
+#define MC_DISB_PTSA_MAX			0x430
+#define MC_RING1_PTSA_RATE			0x47c
+#define MC_RING1_PTSA_MIN			0x480
+#define MC_RING1_PTSA_MAX			0x484
+
+#define MC_PTSA_RATE_MASK			0xff
+#define MC_PTSA_MINMAX_MASK			0x3f
+#define MC_PTSA_MAX_LEVEL			0x1f
+#define MC_PTSA_MIN_ISO				((u32)-5 & MC_PTSA_MINMAX_MASK)
+
+/* Fixed-point constants from the vendor model (fp: x1000, fpa: x10000). */
+#define T124_PTSA_FP_FACTOR			1000
+#define T124_PTSA_ADDITIONAL_FP_FACTOR		10
+#define T124_PTSA_DDA_BW_MARGIN			1100
+#define T124_PTSA_EMC_MIN_FREQ_MHZ_FP		12500
+#define T124_PTSA_EMC_MAX_FREQ_MHZ		1067
+#define T124_PTSA_MAX_GD_FP			1996
+#define T124_PTSA_MAX_GD_FPA			19961
+#define T124_PTSA_LOW_GD_FP \
+	(T124_PTSA_MAX_GD_FP * T124_PTSA_EMC_MIN_FREQ_MHZ_FP * 2 / \
+	 T124_PTSA_EMC_MAX_FREQ_MHZ / T124_PTSA_FP_FACTOR)
+#define T124_PTSA_LOW_GD_FPA \
+	(T124_PTSA_MAX_GD_FPA * T124_PTSA_EMC_MIN_FREQ_MHZ_FP * 2 / \
+	 T124_PTSA_EMC_MAX_FREQ_MHZ / T124_PTSA_FP_FACTOR)
+#define T124_PTSA_DRAM_WIDTH_BITS		64
+#define T124_PTSA_MAX_DDA_RATE			255
+#define T124_PTSA_RATE_WIDTH			8
+#define T124_PTSA_SISO_ALLOC_DIV		2
+
+/* 12.5 MHz * 2 (DDR) * 64 bit / 8 = 200 MB/s, scaled by 1000. */
+#define T124_PTSA_LOW_FREQ_BW_FP \
+	(T124_PTSA_EMC_MIN_FREQ_MHZ_FP * 2 * \
+	 T124_PTSA_DRAM_WIDTH_BITS / 8)
+
+static bool tegra124_ptsa_enable;
+static struct tegra_mc *tegra124_ptsa_mc;
+
+/*
+ * Convert a fraction scaled by 1000 into the 8-bit DDA rate, following
+ * the vendor fraction2dda_fp() (divisor 4, eight fractional bits).
+ */
+static u32 tegra124_ptsa_fraction_to_dda(u32 fraction_fp)
+{
+	u64 fpa = (u64)fraction_fp * T124_PTSA_ADDITIONAL_FP_FACTOR;
+	u32 dda = 0;
+	unsigned int i;
+
+	fpa = div_u64(fpa, 4);
+
+	for (i = 0; i < T124_PTSA_RATE_WIDTH; i++) {
+		u32 whole;
+
+		fpa *= 2;
+		whole = div_u64(fpa, T124_PTSA_FP_FACTOR *
+				T124_PTSA_ADDITIONAL_FP_FACTOR);
+		dda = (dda << 1) | whole;
+		fpa -= (u64)whole * T124_PTSA_FP_FACTOR *
+		       T124_PTSA_ADDITIONAL_FP_FACTOR;
+	}
+
+	if (fpa)
+		dda++;
+
+	return min(dda, (u32)T124_PTSA_MAX_DDA_RATE);
+}
+
+static void tegra124_mc_program_display_ptsa(struct tegra_mc *mc)
+{
+	const struct tegra_mc_client *client;
+	u64 dc0_peak = 0, dc1_peak = 0, ring1_bw;
+	struct icc_node *node;
+	u32 dc0_bw, dc1_bw;
+	u32 dis_frac, disb_frac, ring1_frac;
+	u32 dis_rate, disb_rate, ring1_rate;
+
+	list_for_each_entry(node, &mc->provider.nodes, node_list) {
+		client = node->data;
+		if (!client)
+			continue;
+
+		if (client->swgroup == TEGRA_SWGROUP_DC)
+			dc0_peak = max(dc0_peak, (u64)node->peak_bw);
+		else if (client->swgroup == TEGRA_SWGROUP_DCB)
+			dc1_peak = max(dc1_peak, (u64)node->peak_bw);
+	}
+
+	/*
+	 * tegra124_mc_icc_aggreate() applies the ISO x4 to peak_bw.  Undo
+	 * it and reproduce the vendor per-DC conversion:
+	 *     total_dcX_bw = floor(peak_kBps / 1000) + 1  [MB/s]
+	 */
+	dc0_bw = (u32)div_u64(dc0_peak, 4000) + 1;
+	dc1_bw = (u32)div_u64(dc1_peak, 4000) + 1;
+
+	dis_frac = div_u64((u64)T124_PTSA_LOW_GD_FPA * dc0_bw *
+			   T124_PTSA_DDA_BW_MARGIN,
+			   T124_PTSA_LOW_FREQ_BW_FP *
+			   T124_PTSA_ADDITIONAL_FP_FACTOR);
+	disb_frac = div_u64((u64)T124_PTSA_LOW_GD_FPA * dc1_bw *
+			    T124_PTSA_DDA_BW_MARGIN,
+			    T124_PTSA_LOW_FREQ_BW_FP *
+			    T124_PTSA_ADDITIONAL_FP_FACTOR);
+
+	ring1_bw = (u64)(dc0_bw + dc1_bw) * T124_PTSA_DDA_BW_MARGIN;
+	ring1_bw += ring1_bw / T124_PTSA_SISO_ALLOC_DIV;
+	ring1_frac = div_u64((u64)T124_PTSA_LOW_GD_FP * ring1_bw,
+			     T124_PTSA_LOW_FREQ_BW_FP);
+
+	dis_rate = tegra124_ptsa_fraction_to_dda(dis_frac) &
+		   MC_PTSA_RATE_MASK;
+	disb_rate = tegra124_ptsa_fraction_to_dda(disb_frac) &
+		    MC_PTSA_RATE_MASK;
+	ring1_rate = (tegra124_ptsa_fraction_to_dda(ring1_frac) + 1) &
+		     MC_PTSA_RATE_MASK;
+	if (!ring1_rate)
+		ring1_rate = 1;
+
+	mc_writel(mc, MC_PTSA_MIN_ISO, MC_RING1_PTSA_MIN);
+	mc_writel(mc, MC_PTSA_MAX_LEVEL, MC_RING1_PTSA_MAX);
+	mc_writel(mc, ring1_rate, MC_RING1_PTSA_RATE);
+
+	mc_writel(mc, MC_PTSA_MIN_ISO, MC_DIS_PTSA_MIN);
+	mc_writel(mc, MC_PTSA_MAX_LEVEL, MC_DIS_PTSA_MAX);
+	mc_writel(mc, dis_rate, MC_DIS_PTSA_RATE);
+
+	mc_writel(mc, MC_PTSA_MIN_ISO, MC_DISB_PTSA_MIN);
+	mc_writel(mc, MC_PTSA_MAX_LEVEL, MC_DISB_PTSA_MAX);
+	mc_writel(mc, disb_rate, MC_DISB_PTSA_RATE);
+
+	mc_writel(mc, MC_TIMING_UPDATE, MC_TIMING_CONTROL);
+}
+
+static int tegra124_ptsa_set_enable(const char *val,
+				    const struct kernel_param *kp)
+{
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+
+	if (tegra124_ptsa_enable && tegra124_ptsa_mc)
+		tegra124_mc_program_display_ptsa(tegra124_ptsa_mc);
+
+	return 0;
+}
+
+static const struct kernel_param_ops tegra124_ptsa_param_ops = {
+	.set = tegra124_ptsa_set_enable,
+	.get = param_get_bool,
+};
+
+module_param_cb(ptsa_enable, &tegra124_ptsa_param_ops,
+		&tegra124_ptsa_enable, 0644);
+MODULE_PARM_DESC(ptsa_enable,
+		 "Program Tegra124 display PTSA/DDA rates from ICC bandwidth");
+
 static int tegra124_mc_icc_set(struct icc_node *src, struct icc_node *dst)
 {
-	/* TODO: program PTSA */
+	const struct tegra_mc_client *client;
+	struct tegra_mc *mc;
+
+	mc = icc_provider_to_tegra_mc(src->provider);
+	tegra124_ptsa_mc = mc;
+
+	if (!tegra124_ptsa_enable)
+		return 0;
+
+	/* Skip the bandwidth pre-initialisation done by icc_node_add(). */
+	if (src == dst)
+		return 0;
+
+	/*
+	 * Before the interconnect core is synced, peak_bw is floored to
+	 * init_peak.  The MC provider has no ->get_bw(), hence that floor
+	 * is INT_MAX; skip it instead of feeding it to the PTSA math.
+	 */
+	if (src->init_peak || dst->init_peak)
+		return 0;
+
+	client = src->data;
+	if (!client || (client->swgroup != TEGRA_SWGROUP_DC &&
+			client->swgroup != TEGRA_SWGROUP_DCB))
+		return 0;
+
+	tegra124_mc_program_display_ptsa(mc);
+
 	return 0;
 }
 

@@ -407,6 +407,10 @@ static void tegra_plane_setup_blending(struct tegra_plane *plane,
 	tegra_plane_writel(plane, value, DC_WIN_BLEND_NOMATCH_SELECT);
 
 	value = K2(255) | K1(255) | WINDOW_LAYER_DEPTH(255 - window->zpos);
+
+	if (window->blend_bypass)
+		value |= BLEND_BYPASS;
+
 	tegra_plane_writel(plane, value, DC_WIN_BLEND_LAYER_CONTROL);
 }
 
@@ -416,8 +420,12 @@ tegra_plane_use_horizontal_filtering(struct tegra_plane *plane,
 {
 	struct tegra_dc *dc = plane->dc;
 
-	if (window->src.w == window->dst.w)
+	if (window->scan_column) {
+		if (window->src.h == window->dst.w)
+			return false;
+	} else if (window->src.w == window->dst.w) {
 		return false;
+	}
 
 	if (plane->index == 0 && dc->soc->has_win_a_without_filters)
 		return false;
@@ -431,8 +439,12 @@ tegra_plane_use_vertical_filtering(struct tegra_plane *plane,
 {
 	struct tegra_dc *dc = plane->dc;
 
-	if (window->src.h == window->dst.h)
+	if (window->scan_column) {
+		if (window->src.w == window->dst.h)
+			return false;
+	} else if (window->src.h == window->dst.h) {
 		return false;
+	}
 
 	if (plane->index == 0 && dc->soc->has_win_a_without_filters)
 		return false;
@@ -441,6 +453,26 @@ tegra_plane_use_vertical_filtering(struct tegra_plane *plane,
 		return false;
 
 	return true;
+}
+
+static bool
+tegra_plane_format_supports_v_filter_optimize(u32 format)
+{
+	/*
+	 * TRM 21.9.59 / 21.11.59 / 21.13.59: V_FILTER_OPTIMIZE cannot be used
+	 * with the 420P, 422R and 422RA formats.
+	 */
+	switch (format) {
+	case WIN_COLOR_DEPTH_YCbCr420P:
+	case WIN_COLOR_DEPTH_YUV420P:
+	case WIN_COLOR_DEPTH_YCbCr422R:
+	case WIN_COLOR_DEPTH_YUV422R:
+	case WIN_COLOR_DEPTH_YCbCr422RA:
+	case WIN_COLOR_DEPTH_YUV422RA:
+		return false;
+	default:
+		return true;
+	}
 }
 
 static void tegra_dc_setup_window(struct tegra_plane *plane,
@@ -473,8 +505,19 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 
 	h_offset = window->src.x * bpp;
 	v_offset = window->src.y;
-	h_size = window->src.w * bpp;
-	v_size = window->src.h;
+
+	/*
+	 * With SCAN_COLUMN the memfetch unit walks the Y axis in memory and
+	 * stores the fetched columns as rows, so the pre-scaled size and the
+	 * scaling increments exchange the source width and height.
+	 */
+	if (window->scan_column) {
+		h_size = window->src.h * bpp;
+		v_size = window->src.w;
+	} else {
+		h_size = window->src.w * bpp;
+		v_size = window->src.h;
+	}
 
 	if (window->reflect_x)
 		h_offset += (window->src.w - 1) * bpp;
@@ -492,14 +535,28 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 	if (yuv && planes > 1)
 		bpp = 2;
 
-	h_dda = compute_dda_inc(window->src.w, window->dst.w, false, bpp);
-	v_dda = compute_dda_inc(window->src.h, window->dst.h, true, bpp);
+	if (window->scan_column) {
+		h_dda = compute_dda_inc(window->src.h, window->dst.w, false,
+					bpp);
+		v_dda = compute_dda_inc(window->src.w, window->dst.h, true,
+					bpp);
+	} else {
+		h_dda = compute_dda_inc(window->src.w, window->dst.w, false,
+					bpp);
+		v_dda = compute_dda_inc(window->src.h, window->dst.h, true,
+					bpp);
+	}
 
 	value = V_DDA_INC(v_dda) | H_DDA_INC(h_dda);
 	tegra_plane_writel(plane, value, DC_WIN_DDA_INC);
 
-	h_dda = compute_initial_dda(window->src.x);
-	v_dda = compute_initial_dda(window->src.y);
+	if (window->scan_column) {
+		h_dda = compute_initial_dda(window->src.y);
+		v_dda = compute_initial_dda(window->src.x);
+	} else {
+		h_dda = compute_initial_dda(window->src.x);
+		v_dda = compute_initial_dda(window->src.y);
+	}
 
 	tegra_plane_writel(plane, h_dda, DC_WIN_H_INITIAL_DDA);
 	tegra_plane_writel(plane, v_dda, DC_WIN_V_INITIAL_DDA);
@@ -590,6 +647,9 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 	if (window->reflect_y)
 		value |= V_DIRECTION;
 
+	if (window->scan_column)
+		value |= SCAN_COLUMN;
+
 	if (tegra_plane_use_horizontal_filtering(plane, window)) {
 		/*
 		 * Enable horizontal 6-tap filter and set filtering
@@ -626,6 +686,9 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 			tegra_plane_writel(plane, k, DC_WIN_V_FILTER_P(i));
 
 		value |= V_FILTER;
+
+		if (tegra_plane_format_supports_v_filter_optimize(window->format))
+			value |= V_FILTER_OPTIMIZE;
 	}
 
 	tegra_plane_writel(plane, value, DC_WIN_WIN_OPTIONS);
@@ -701,6 +764,34 @@ static const u32 tegra124_primary_formats[] = {
 	/* new on Tegra124 */
 	DRM_FORMAT_RGBX8888,
 	DRM_FORMAT_BGRX8888,
+	/*
+	 * Window A supports the same YUV formats as the overlay windows
+	 * (TRM 21.1.3 and 21.3.3).  Window A is also the only window with
+	 * the line buffer for planar YUV rotation (TRM 21.3.1.2), so these
+	 * formats let the vendor VDE I420 surface and other YUV producers
+	 * reach the panel through the primary plane.
+	 *
+	 * Modifier support is handled by tegra_plane_format_mod_supported()
+	 * (up to 3 planes) and tegra_fb_create() (64-byte pitch/offset
+	 * alignment); 3-plane formats additionally require matching U/V
+	 * pitches in tegra_plane_atomic_check().
+	 */
+	/* packed formats */
+	DRM_FORMAT_UYVY,
+	DRM_FORMAT_YUYV,
+	DRM_FORMAT_YVYU,
+	DRM_FORMAT_VYUY,
+	/* planar formats */
+	DRM_FORMAT_YUV420, /* YU12 */
+	DRM_FORMAT_YUV422, /* YU16 */
+	DRM_FORMAT_YUV444, /* YU24 */
+	/* semi-planar formats */
+	DRM_FORMAT_NV12,
+	DRM_FORMAT_NV21,
+	DRM_FORMAT_NV16,
+	DRM_FORMAT_NV61,
+	DRM_FORMAT_NV24,
+	DRM_FORMAT_NV42,
 };
 
 static const u64 tegra124_modifiers[] = {
@@ -711,6 +802,13 @@ static const u64 tegra124_modifiers[] = {
 	DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(3),
 	DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(4),
 	DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(5),
+	/* Canonical block-linear form produced by the GPU stack */
+	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 0),
+	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 1),
+	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 2),
+	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 3),
+	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 4),
+	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 5),
 	DRM_FORMAT_MOD_INVALID
 };
 
@@ -721,6 +819,8 @@ static int tegra_plane_atomic_check(struct drm_plane *plane,
 										 plane);
 	struct tegra_plane_state *plane_state = to_tegra_plane_state(new_plane_state);
 	unsigned int supported_rotation = DRM_MODE_ROTATE_0 |
+					  DRM_MODE_ROTATE_90 |
+					  DRM_MODE_ROTATE_270 |
 					  DRM_MODE_REFLECT_X |
 					  DRM_MODE_REFLECT_Y;
 	unsigned int rotation = new_plane_state->rotation;
@@ -777,15 +877,50 @@ static int tegra_plane_atomic_check(struct drm_plane *plane,
 
 	rotation = drm_rotation_simplify(rotation, supported_rotation);
 
-	if (rotation & DRM_MODE_REFLECT_X)
-		plane_state->reflect_x = true;
-	else
-		plane_state->reflect_x = false;
+	/*
+	 * 90/270 degree rotation uses the memfetch SCAN_COLUMN mode, which
+	 * the display controller supports only for block-linear surfaces
+	 * (TRM "Rotation Support").  Window A (controller pipe 0) is the only
+	 * one documented to perform the transformation.  Planar YUV (3-plane)
+	 * is allowed here: the vendor VDE surface is block-linear I420 with
+	 * 16-byte aligned strides, and 3-plane scanout is already gated by
+	 * tegra_plane_format_mod_supported().
+	 */
+	if (rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) {
+		if (rotation & (DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y))
+			return -EINVAL;
 
-	if (rotation & DRM_MODE_REFLECT_Y)
-		plane_state->reflect_y = true;
-	else
+		if (tiling->mode != TEGRA_BO_TILING_MODE_BLOCK)
+			return -EINVAL;
+
+		if (new_plane_state->fb->format->num_planes > 3)
+			return -EINVAL;
+
+		if (dc->pipe != 0 || plane->index != 0)
+			return -EINVAL;
+
+		/*
+		 * Only Window A (primary, index 0) has the line buffer needed
+		 * for SCAN_COLUMN rotation (TRM "Rotation Support",
+		 * "Line Buffer").  Overlay windows must reject 90/270 instead
+		 * of programming an unsupported combination that underflows.
+		 *
+		 * Empirically calibrated on wx_na_wf / DSI with standard
+		 * top-left origin buffers (GL/nouveau scanout): the TRM
+		 * V_DIR=1 setting for 90/270 reflects these images vertically,
+		 * so V_DIR stays 0.  With V_DIR=0, H_DIR selects the rotation
+		 * direction:
+		 *   ROTATE_90  -> SCAN_COLUMN=1, H_DIR=1, V_DIR=0 (X11 verified)
+		 *   ROTATE_270 -> SCAN_COLUMN=1, H_DIR=0, V_DIR=0
+		 */
+		plane_state->reflect_x = !!(rotation & DRM_MODE_ROTATE_90);
 		plane_state->reflect_y = false;
+		plane_state->scan_column = true;
+	} else {
+		plane_state->scan_column = false;
+		plane_state->reflect_x = !!(rotation & DRM_MODE_REFLECT_X);
+		plane_state->reflect_y = !!(rotation & DRM_MODE_REFLECT_Y);
+	}
 
 	/*
 	 * Tegra doesn't support different strides for U and V planes so we
@@ -821,6 +956,15 @@ static void tegra_plane_atomic_disable(struct drm_plane *plane,
 	value = tegra_plane_readl(p, DC_WIN_WIN_OPTIONS);
 	value &= ~WIN_ENABLE;
 	tegra_plane_writel(p, value, DC_WIN_WIN_OPTIONS);
+
+	/*
+	 * Drop the plane's interconnect bandwidth vote.  The CRTC disable
+	 * path only clears planes that are still attached to the CRTC; a
+	 * plane detached before the output is turned off would otherwise
+	 * keep the display EMC floor alive with the screen blanked.
+	 */
+	icc_set_bw(p->icc_mem, 0, 0);
+	icc_set_bw(p->icc_mem_vfilter, 0, 0);
 }
 
 static void tegra_plane_atomic_update(struct drm_plane *plane,
@@ -853,6 +997,8 @@ static void tegra_plane_atomic_update(struct drm_plane *plane,
 	window.bits_per_pixel = fb->format->cpp[0] * 8;
 	window.reflect_x = tegra_plane_state->reflect_x;
 	window.reflect_y = tegra_plane_state->reflect_y;
+	window.scan_column = tegra_plane_state->scan_column;
+	window.blend_bypass = tegra_plane_state->blend_bypass;
 
 	/* copy from state */
 	window.zpos = new_state->normalized_zpos;
@@ -873,6 +1019,21 @@ static void tegra_plane_atomic_update(struct drm_plane *plane,
 	}
 
 	tegra_dc_setup_window(p, &window);
+
+	/*
+	 * Keep the display's DVFS-ready sideband deasserted until the window
+	 * line buffer has a small amount of data buffered.  The reset value
+	 * disables the threshold, which tells the MC that the display is
+	 * always ready for an EMC frequency change; the K1 TRM (21.10.41)
+	 * warns that long-term underflow can happen when the memory clock
+	 * changes while the display is fetching.  128 64-byte atoms (8 KiB)
+	 * is less than two 1200x4B lines and well below the 48 KiB line
+	 * buffer, so it only guards the fill phase and does not block DVFS
+	 * during steady state.
+	 */
+	tegra_plane_writel(p, LATENCY_THRESHOLD_ENABLE |
+			      LATENCY_THRESHOLD_ATOMS(128),
+			   DC_WINBUF_LATENCY_THRESHOLD);
 }
 
 static const struct drm_plane_helper_funcs tegra_plane_helper_funcs = {
@@ -941,10 +1102,13 @@ static struct drm_plane *tegra_primary_plane_create(struct drm_device *drm,
 	drm_plane_helper_add(&plane->base, &tegra_plane_helper_funcs);
 	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
 
+	/* Window A (primary) is the only window that supports SCAN_COLUMN. */
 	err = drm_plane_create_rotation_property(&plane->base,
 						 DRM_MODE_ROTATE_0,
 						 DRM_MODE_ROTATE_0 |
+						 DRM_MODE_ROTATE_90 |
 						 DRM_MODE_ROTATE_180 |
+						 DRM_MODE_ROTATE_270 |
 						 DRM_MODE_REFLECT_X |
 						 DRM_MODE_REFLECT_Y);
 	if (err < 0)
@@ -956,6 +1120,16 @@ static struct drm_plane *tegra_primary_plane_create(struct drm_device *drm,
 
 static const u32 tegra_legacy_cursor_plane_formats[] = {
 	DRM_FORMAT_RGBA8888,
+	/*
+	 * wlroots asks for ARGB8888 for the hardware cursor; without it the
+	 * compositor falls back to a software cursor, which disables direct
+	 * scanout while the pointer is visible.  The legacy cursor path has
+	 * no programmable byte-swap/format register (TRM 21.3.9 describes a
+	 * fixed 32-bpp RGBA cursor surface), so the memory byte order must be
+	 * verified visually on the panel; if red/blue are swapped, this list
+	 * entry alone does not fix the color order.
+	 */
+	DRM_FORMAT_ARGB8888,
 };
 
 static const u32 tegra_cursor_plane_formats[] = {
@@ -1396,6 +1570,10 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 	drm_plane_helper_add(&plane->base, &tegra_plane_helper_funcs);
 	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
 
+	/*
+	 * Overlay windows do not have the line buffer for SCAN_COLUMN
+	 * rotation.  Advertise only 0/180 degree rotation and reflections.
+	 */
 	err = drm_plane_create_rotation_property(&plane->base,
 						 DRM_MODE_ROTATE_0,
 						 DRM_MODE_ROTATE_0 |
@@ -2488,6 +2666,88 @@ tegra_plane_overlap_mask(struct drm_crtc_state *state,
 	return overlap_mask;
 }
 
+static bool
+tegra_plane_has_visible_overlap_above(struct drm_atomic_commit *state,
+				      const struct drm_plane_state *plane_state)
+{
+	const struct drm_crtc_state *crtc_state;
+	const struct drm_plane_state *other_state;
+	struct drm_plane *other;
+	struct drm_rect rect;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, plane_state->crtc);
+	if (!crtc_state)
+		return true;
+
+	drm_atomic_crtc_state_for_each_plane_state(other, other_state,
+						  crtc_state) {
+		if (other == plane_state->plane)
+			continue;
+
+		if (!other_state->visible || !other_state->fb)
+			continue;
+
+		/* The cursor is a separate blending stage above all windows. */
+		if (other->type == DRM_PLANE_TYPE_CURSOR)
+			continue;
+
+		if (other_state->normalized_zpos <= plane_state->normalized_zpos)
+			continue;
+
+		rect = plane_state->dst;
+		if (drm_rect_intersect(&rect, &other_state->dst))
+			return true;
+	}
+
+	return false;
+}
+
+static int tegra_crtc_update_blend_bypass(struct drm_crtc *crtc,
+					  struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *new_crtc_state;
+	const struct drm_plane_state *plane_state;
+	struct drm_plane_state *new_plane_state;
+	struct tegra_plane_state *tegra_state;
+	struct tegra_dc *dc = to_tegra_dc(crtc);
+	struct drm_plane *plane;
+
+	if (dc->soc->has_legacy_blending || dc->soc->has_nvdisplay)
+		return 0;
+
+	new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	if (!new_crtc_state)
+		return 0;
+
+	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state,
+						  new_crtc_state) {
+		bool bypass;
+
+		if (plane->type == DRM_PLANE_TYPE_CURSOR)
+			continue;
+
+		bypass = plane_state->visible && plane_state->fb &&
+			 !plane_state->fb->format->has_alpha &&
+			 !tegra_plane_has_visible_overlap_above(state, plane_state);
+
+		new_plane_state = drm_atomic_get_new_plane_state(state, plane);
+		if (!new_plane_state) {
+			tegra_state = to_tegra_plane_state(plane->state);
+			if (tegra_state->blend_bypass == bypass)
+				continue;
+
+			new_plane_state = drm_atomic_get_plane_state(state, plane);
+			if (IS_ERR(new_plane_state))
+				return PTR_ERR(new_plane_state);
+		}
+
+		tegra_state = to_tegra_plane_state(new_plane_state);
+		tegra_state->blend_bypass = bypass;
+	}
+
+	return 0;
+}
+
 static int tegra_crtc_calculate_memory_bandwidth(struct drm_crtc *crtc,
 						 struct drm_atomic_commit *state)
 {
@@ -2606,6 +2866,10 @@ static int tegra_crtc_atomic_check(struct drm_crtc *crtc,
 	int err;
 
 	err = tegra_crtc_calculate_memory_bandwidth(crtc, state);
+	if (err)
+		return err;
+
+	err = tegra_crtc_update_blend_bypass(crtc, state);
 	if (err)
 		return err;
 
