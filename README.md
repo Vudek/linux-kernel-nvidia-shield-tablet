@@ -16,6 +16,9 @@ Wi-Fi (`wx_na_wf` / `tn8`, Tegra124 / Tegra K1, ARMv7).
 - Tegra UART RX DMA stop race fix.
 - Broadcom Bluetooth `HCI_Host_Buffer_Size` initialization for stable A2DP
   playback on BCM43241.
+- Backported fixes from Linux 7.3.1 for Nouveau, DRM blend/display plane
+  properties, brcmfmac SDIO/P2P, chipidea Tegra USB, and Tegra
+  fuse/PMC/MC/EMC drivers.
 
 ## Building
 
