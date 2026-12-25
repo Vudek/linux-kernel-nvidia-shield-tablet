@@ -7,6 +7,8 @@ Wi-Fi (`wx_na_wf` / `tn8`, Tegra124 / Tegra K1, ARMv7).
 
 - Tegra124 / SHIELD Tablet device tree, clock, PMC, memory controller,
   interconnect and regulator integration.
+- Tegra124 MC GPU latency allowance fix: program `gpusrd`/`gpuswr` in the
+  `GPU_0` register (`0x3ac`) instead of colliding with `displayd` (`0x3c8`).
 - Tegra DRM display improvements: HDMI hot-plug and reliable HPD handling, hardware rotation, YUV/block-linear plane
   support, framebuffer validation and scanout handling.
 - Tegra VDE H.264 decoding improvements and ARMv7 linearization helpers.
