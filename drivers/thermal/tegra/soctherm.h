@@ -68,8 +68,8 @@
  * @pdiv: the sensor count post-divider to use during runtime
  * @pdiv_ate: the sensor count post-divider used during automated test
  * @pdiv_mask: register bitfield mask for the PDIV field for this sensor
- * @pllx_hotspot_diff: hotspot offset from the PLLX sensor, must be 0 for
-    PLLX sensor group
+ * @pllx_hotspot_diff: hotspot offset from the PLLX sensor as written to the
+ *    register, in units of 0.5 C on Tegra124, must be 0 for PLLX sensor group
  * @pllx_hotspot_mask: register bitfield mask for the HOTSPOT field
  */
 struct tegra_tsensor_group {
