@@ -475,6 +475,68 @@ tegra_plane_format_supports_v_filter_optimize(u32 format)
 	}
 }
 
+/*
+ * YCbCr to RGB coefficients for DC_WIN_CSC_*: YOF is s.7.0, KYRGB 2.8,
+ * KUR/KVR/KUB/KVB s.2.8 and KUG/KVG s.1.8, all two's complement (TRM
+ * section 21.9.19 ff.). Limited range scales luma by 255/219 and chroma
+ * by 255/224; the BT.601 limited set keeps the driver's historic values.
+ */
+struct tegra_dc_csc {
+	u16 yof, kyrgb, kur, kvr, kug, kvg, kub, kvb;
+};
+
+static const struct tegra_dc_csc tegra_dc_csc[][2] = {
+	[DRM_COLOR_YCBCR_BT601] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00f0, 0x012a, 0x0000, 0x0198, 0x039b, 0x032f, 0x0204, 0x0000
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x0000, 0x0100, 0x0000, 0x0167, 0x03a8, 0x0349, 0x01c6, 0x0000
+		},
+	},
+	[DRM_COLOR_YCBCR_BT709] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00f0, 0x012a, 0x0000, 0x01cb, 0x03c9, 0x0378, 0x021d, 0x0000
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x0000, 0x0100, 0x0000, 0x0193, 0x03d0, 0x0388, 0x01db, 0x0000
+		},
+	},
+	[DRM_COLOR_YCBCR_BT2020] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00f0, 0x012a, 0x0000, 0x01ae, 0x03d0, 0x0359, 0x0224, 0x0000
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x0000, 0x0100, 0x0000, 0x017a, 0x03d6, 0x036e, 0x01e2, 0x0000
+		},
+	},
+};
+
+static void tegra_plane_setup_csc(struct tegra_plane *plane,
+				  const struct tegra_dc_window *window)
+{
+	enum drm_color_encoding encoding = window->color_encoding;
+	enum drm_color_range range = window->color_range;
+	const struct tegra_dc_csc *csc;
+
+	if (encoding >= ARRAY_SIZE(tegra_dc_csc))
+		encoding = DRM_COLOR_YCBCR_BT601;
+
+	if (range != DRM_COLOR_YCBCR_FULL_RANGE)
+		range = DRM_COLOR_YCBCR_LIMITED_RANGE;
+
+	csc = &tegra_dc_csc[encoding][range];
+
+	tegra_plane_writel(plane, csc->yof, DC_WIN_CSC_YOF);
+	tegra_plane_writel(plane, csc->kyrgb, DC_WIN_CSC_KYRGB);
+	tegra_plane_writel(plane, csc->kur, DC_WIN_CSC_KUR);
+	tegra_plane_writel(plane, csc->kvr, DC_WIN_CSC_KVR);
+	tegra_plane_writel(plane, csc->kug, DC_WIN_CSC_KUG);
+	tegra_plane_writel(plane, csc->kvg, DC_WIN_CSC_KVG);
+	tegra_plane_writel(plane, csc->kub, DC_WIN_CSC_KUB);
+	tegra_plane_writel(plane, csc->kvb, DC_WIN_CSC_KVB);
+}
+
 static void tegra_dc_setup_window(struct tegra_plane *plane,
 				  const struct tegra_dc_window *window)
 {
@@ -626,16 +688,7 @@ static void tegra_dc_setup_window(struct tegra_plane *plane,
 	value = WIN_ENABLE;
 
 	if (yuv) {
-		/* setup default colorspace conversion coefficients */
-		tegra_plane_writel(plane, 0x00f0, DC_WIN_CSC_YOF);
-		tegra_plane_writel(plane, 0x012a, DC_WIN_CSC_KYRGB);
-		tegra_plane_writel(plane, 0x0000, DC_WIN_CSC_KUR);
-		tegra_plane_writel(plane, 0x0198, DC_WIN_CSC_KVR);
-		tegra_plane_writel(plane, 0x039b, DC_WIN_CSC_KUG);
-		tegra_plane_writel(plane, 0x032f, DC_WIN_CSC_KVG);
-		tegra_plane_writel(plane, 0x0204, DC_WIN_CSC_KUB);
-		tegra_plane_writel(plane, 0x0000, DC_WIN_CSC_KVB);
-
+		tegra_plane_setup_csc(plane, window);
 		value |= CSC_ENABLE;
 	} else if (window->bits_per_pixel < 24) {
 		value |= COLOR_EXPAND;
@@ -812,6 +865,34 @@ static const u64 tegra124_modifiers[] = {
 	DRM_FORMAT_MOD_INVALID
 };
 
+static void tegra_plane_create_color_properties(struct tegra_dc *dc,
+						struct drm_plane *plane,
+						const u32 *formats,
+						unsigned int num_formats)
+{
+	unsigned int i;
+	int err;
+
+	for (i = 0; i < num_formats; i++)
+		if (drm_format_info(formats[i])->is_yuv)
+			break;
+
+	if (i == num_formats)
+		return;
+
+	err = drm_plane_create_color_properties(plane,
+						BIT(DRM_COLOR_YCBCR_BT601) |
+						BIT(DRM_COLOR_YCBCR_BT709) |
+						BIT(DRM_COLOR_YCBCR_BT2020),
+						BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+						BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+						DRM_COLOR_YCBCR_BT601,
+						DRM_COLOR_YCBCR_LIMITED_RANGE);
+	if (err < 0)
+		dev_err(dc->dev, "failed to create color properties: %d\n",
+			err);
+}
+
 static int tegra_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *state)
 {
@@ -905,16 +986,14 @@ static int tegra_plane_atomic_check(struct drm_plane *plane,
 		 * "Line Buffer").  Overlay windows must reject 90/270 instead
 		 * of programming an unsupported combination that underflows.
 		 *
-		 * Empirically calibrated on wx_na_wf / DSI with standard
-		 * top-left origin buffers (GL/nouveau scanout): the TRM
-		 * V_DIR=1 setting for 90/270 reflects these images vertically,
-		 * so V_DIR stays 0.  With V_DIR=0, H_DIR selects the rotation
-		 * direction:
-		 *   ROTATE_90  -> SCAN_COLUMN=1, H_DIR=1, V_DIR=0 (X11 verified)
-		 *   ROTATE_270 -> SCAN_COLUMN=1, H_DIR=0, V_DIR=0
+		 * SCAN_COLUMN alone transposes the image, which mirrors it.
+		 * One direction bit makes it a rotation: H_DIRECTION gives
+		 * DRM's (counter-clockwise) 90 degrees, V_DIRECTION 270. The
+		 * TRM table sets V_DIRECTION for both, but that reflects 90
+		 * degrees vertically on wx_na_wf with top-left origin buffers.
 		 */
 		plane_state->reflect_x = !!(rotation & DRM_MODE_ROTATE_90);
-		plane_state->reflect_y = false;
+		plane_state->reflect_y = !!(rotation & DRM_MODE_ROTATE_270);
 		plane_state->scan_column = true;
 	} else {
 		plane_state->scan_column = false;
@@ -1005,6 +1084,8 @@ static void tegra_plane_atomic_update(struct drm_plane *plane,
 	window.tiling = tegra_plane_state->tiling;
 	window.format = tegra_plane_state->format;
 	window.swap = tegra_plane_state->swap;
+	window.color_encoding = new_state->color_encoding;
+	window.color_range = new_state->color_range;
 
 	for (i = 0; i < fb->format->num_planes; i++) {
 		window.base[i] = tegra_plane_state->iova[i] + fb->offsets[i];
@@ -1103,6 +1184,8 @@ static struct drm_plane *tegra_primary_plane_create(struct drm_device *drm,
 	drm_plane_helper_add(&plane->base, &tegra_plane_helper_funcs);
 	drm_plane_create_blend_mode_property(&plane->base, blend_caps);
 	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
+	tegra_plane_create_color_properties(dc, &plane->base, formats,
+					    num_formats);
 
 	/* Window A (primary) is the only window that supports SCAN_COLUMN. */
 	err = drm_plane_create_rotation_property(&plane->base,
@@ -1538,6 +1621,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 	struct tegra_plane *plane;
 	unsigned int num_formats;
 	enum drm_plane_type type;
+	const u64 *modifiers;
 	const u32 *formats;
 	int err;
 
@@ -1552,6 +1636,16 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 	num_formats = dc->soc->num_overlay_formats;
 	formats = dc->soc->overlay_formats;
 
+	/*
+	 * Windows B and C fetch block-linear surfaces just like window A
+	 * (DC_WINBUF_SURFACE_KIND is per window), so they can scan out the
+	 * same tiled buffers as the primary plane.
+	 */
+	if (dc->soc->supports_block_linear)
+		modifiers = dc->soc->modifiers;
+	else
+		modifiers = linear_modifiers;
+
 	err = tegra_plane_interconnect_init(plane);
 	if (err) {
 		kfree(plane);
@@ -1565,7 +1659,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 
 	err = drm_universal_plane_init(drm, &plane->base, possible_crtcs,
 				       &tegra_plane_funcs, formats,
-				       num_formats, linear_modifiers,
+				       num_formats, modifiers,
 				       type, NULL);
 	if (err < 0) {
 		kfree(plane);
@@ -1575,6 +1669,8 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 	drm_plane_helper_add(&plane->base, &tegra_plane_helper_funcs);
 	drm_plane_create_blend_mode_property(&plane->base, blend_caps);
 	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
+	tegra_plane_create_color_properties(dc, &plane->base, formats,
+					    num_formats);
 
 	/*
 	 * Overlay windows do not have the line buffer for SCAN_COLUMN
