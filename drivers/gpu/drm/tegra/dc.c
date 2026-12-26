@@ -986,16 +986,14 @@ static int tegra_plane_atomic_check(struct drm_plane *plane,
 		 * "Line Buffer").  Overlay windows must reject 90/270 instead
 		 * of programming an unsupported combination that underflows.
 		 *
-		 * Empirically calibrated on wx_na_wf / DSI with standard
-		 * top-left origin buffers (GL/nouveau scanout): the TRM
-		 * V_DIR=1 setting for 90/270 reflects these images vertically,
-		 * so V_DIR stays 0.  With V_DIR=0, H_DIR selects the rotation
-		 * direction:
-		 *   ROTATE_90  -> SCAN_COLUMN=1, H_DIR=1, V_DIR=0 (X11 verified)
-		 *   ROTATE_270 -> SCAN_COLUMN=1, H_DIR=0, V_DIR=0
+		 * SCAN_COLUMN alone transposes the image, which mirrors it.
+		 * One direction bit makes it a rotation: H_DIRECTION gives
+		 * DRM's (counter-clockwise) 90 degrees, V_DIRECTION 270. The
+		 * TRM table sets V_DIRECTION for both, but that reflects 90
+		 * degrees vertically on wx_na_wf with top-left origin buffers.
 		 */
 		plane_state->reflect_x = !!(rotation & DRM_MODE_ROTATE_90);
-		plane_state->reflect_y = false;
+		plane_state->reflect_y = !!(rotation & DRM_MODE_ROTATE_270);
 		plane_state->scan_column = true;
 	} else {
 		plane_state->scan_column = false;
