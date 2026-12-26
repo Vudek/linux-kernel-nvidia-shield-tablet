@@ -38,6 +38,7 @@ struct ttm_tt;
 struct ttm_resource;
 struct ttm_buffer_object;
 struct ttm_operation_ctx;
+struct ttm_pool;
 struct ttm_pool_tt_restore;
 
 /**
@@ -110,6 +111,8 @@ struct ttm_tt {
 	struct sg_table *sg;
 	/** @dma_address: The DMA (bus) addresses of the pages. */
 	dma_addr_t *dma_address;
+	/** @dma_pool: Pool owning streaming DMA mappings during shmem swap. */
+	struct ttm_pool *dma_pool;
 	/** @swap_storage: Pointer to shmem struct file for swap storage. */
 	struct file *swap_storage;
 	/**
