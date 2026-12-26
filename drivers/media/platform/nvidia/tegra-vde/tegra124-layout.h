@@ -8,8 +8,12 @@
 
 #ifdef __KERNEL__
 #include <linux/errno.h>
+#include <linux/minmax.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#ifdef CONFIG_KERNEL_MODE_NEON
+#include <asm/neon.h>
+#endif
 #else
 #include <errno.h>
 #include <stdint.h>
@@ -65,6 +69,36 @@ extern void tegra_vde_t124_interleave_arm(void *dst, const void *cb,
 					  const void *cr,
 					  unsigned int pitch,
 					  unsigned int height);
+extern void tegra_vde_t124_interleave_neon(void *dst, const void *cb,
+					   const void *cr,
+					   unsigned int pitch,
+					   unsigned int height);
+
+static inline void tegra_vde_t124_interleave(u8 *dst, const u8 *cb,
+					     const u8 *cr, unsigned int pitch,
+					     unsigned int height)
+{
+#ifdef CONFIG_KERNEL_MODE_NEON
+	if (cpu_has_neon()) {
+		/* Preemption is off while using NEON: do a few GOB rows a time */
+		while (height) {
+			unsigned int rows = min(height, 32U);
+			size_t size = (size_t)pitch * rows;
+
+			kernel_neon_begin();
+			tegra_vde_t124_interleave_neon(dst, cb, cr, pitch, rows);
+			kernel_neon_end();
+
+			dst += 2 * size;
+			cb += size;
+			cr += size;
+			height -= rows;
+		}
+		return;
+	}
+#endif
+	tegra_vde_t124_interleave_arm(dst, cb, cr, pitch, height);
+}
 #endif
 
 static inline int tegra_vde_t124_linearize(void *destination, size_t dst_size,
@@ -190,8 +224,8 @@ static inline int tegra_vde_t124_linearize_nv12(void *destination,
 		return ret;
 
 #if defined(__arm__) && !defined(__aarch64__)
-	tegra_vde_t124_interleave_arm(dst + y_size, scb, scr,
-				      chroma_pitch, chroma_height);
+	tegra_vde_t124_interleave(dst + y_size, scb, scr,
+				  chroma_pitch, chroma_height);
 	return 0;
 #else
 	unsigned int gx, gy;
