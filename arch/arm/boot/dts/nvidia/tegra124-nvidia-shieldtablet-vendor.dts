@@ -113,8 +113,49 @@
 	psci {
 		compatible = "arm,psci";
 		method = "smc";
+		cpu_suspend = <0x84000001>;
 		cpu_off = <0x84000002>;
 		cpu_on = <0x84000003>;
+	};
+
+	cpus {
+		cpu@0 {
+			enable-method = "psci";
+			cpu-idle-states = <&cpu_power_down>;
+		};
+
+		cpu@1 {
+			enable-method = "psci";
+			cpu-idle-states = <&cpu_power_down>;
+		};
+
+		cpu@2 {
+			enable-method = "psci";
+			cpu-idle-states = <&cpu_power_down>;
+		};
+
+		cpu@3 {
+			enable-method = "psci";
+			cpu-idle-states = <&cpu_power_down>;
+		};
+
+		idle-states {
+			entry-method = "psci";
+
+			/*
+			 * C7: this core is powered off, the L2 cache and the CPU
+			 * rail stay on. The architected timer and the GIC keep
+			 * running, so the core's own timer can wake it.
+			 */
+			cpu_power_down: cpu-power-down {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x00010005>;
+				entry-latency-us = <300>;
+				exit-latency-us = <500>;
+				wakeup-latency-us = <500>;
+				min-residency-us = <1000>;
+			};
+		};
 	};
 };
 
