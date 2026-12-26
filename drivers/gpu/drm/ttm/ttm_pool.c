@@ -889,15 +889,43 @@ int ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 		   struct ttm_operation_ctx *ctx)
 {
 	struct ttm_pool_alloc_state alloc;
+	int ret;
 
 	if (WARN_ON(ttm_tt_is_backed_up(tt)))
 		return -EINVAL;
 
 	ttm_pool_alloc_state_init(tt, &alloc);
 
-	return __ttm_pool_alloc(pool, tt, ctx, &alloc, NULL);
+	ret = __ttm_pool_alloc(pool, tt, ctx, &alloc, NULL);
+	if (!ret && tt->dma_address && !ttm_pool_uses_dma_alloc(pool) &&
+	    !(tt->page_flags & TTM_TT_FLAG_EXTERNAL) &&
+	    dma_dev_need_sync(pool->dev))
+		tt->dma_pool = pool;
+	return ret;
 }
 EXPORT_SYMBOL(ttm_pool_alloc);
+
+/* Use the same ranges as ttm_pool_map(), even across adjacent mappings. */
+void ttm_pool_sync_swap(struct ttm_tt *tt, bool for_cpu)
+{
+	struct ttm_pool *pool = tt->dma_pool;
+	unsigned long i, nr;
+
+	if (!pool)
+		return;
+
+	for (i = 0; i < tt->num_pages; i += nr) {
+		dma_addr_t addr = tt->dma_address[i];
+
+		nr = 1UL << ttm_pool_page_order(pool, tt->pages[i]);
+		if (for_cpu)
+			dma_sync_single_for_cpu(pool->dev, addr, nr << PAGE_SHIFT,
+						DMA_BIDIRECTIONAL);
+		else
+			dma_sync_single_for_device(pool->dev, addr, nr << PAGE_SHIFT,
+						   DMA_BIDIRECTIONAL);
+	}
+}
 
 /**
  * ttm_pool_restore_and_alloc - Fill a ttm_tt, restoring previously backed-up
@@ -965,6 +993,7 @@ void ttm_pool_free(struct ttm_pool *pool, struct ttm_tt *tt)
 {
 	int nid = ttm_pool_nid(pool);
 
+	tt->dma_pool = NULL;
 	ttm_pool_free_range(pool, tt, tt->caching, 0, tt->num_pages);
 
 	while (atomic_long_read(&allocated_pages[nid]) > pool_node_limit[nid]) {

@@ -159,6 +159,7 @@ static void ttm_tt_init_fields(struct ttm_tt *ttm,
 	ttm->num_pages = (PAGE_ALIGN(bo->base.size) >> PAGE_SHIFT) + extra_pages;
 	ttm->page_flags = page_flags;
 	ttm->dma_address = NULL;
+	ttm->dma_pool = NULL;
 	ttm->swap_storage = NULL;
 	ttm->sg = bo->sg;
 	ttm->caching = caching;
@@ -338,6 +339,8 @@ int ttm_tt_swapout(struct ttm_device *bdev, struct ttm_tt *ttm,
 	swap_space = swap_storage->f_mapping;
 	gfp_flags &= mapping_gfp_mask(swap_space);
 
+	ttm_pool_sync_swap(ttm, true);
+
 	for (i = 0; i < ttm->num_pages; ++i) {
 		from_page = ttm->pages[i];
 		if (unlikely(from_page == NULL))
@@ -354,6 +357,7 @@ int ttm_tt_swapout(struct ttm_device *bdev, struct ttm_tt *ttm,
 		put_page(to_page);
 	}
 
+	ttm_pool_sync_swap(ttm, false);
 	ttm_tt_unpopulate(bdev, ttm);
 	ttm->swap_storage = swap_storage;
 	ttm->page_flags |= TTM_TT_FLAG_SWAPPED;
@@ -361,6 +365,7 @@ int ttm_tt_swapout(struct ttm_device *bdev, struct ttm_tt *ttm,
 	return ttm->num_pages;
 
 out_err:
+	ttm_pool_sync_swap(ttm, false);
 	fput(swap_storage);
 
 	return ret;
@@ -406,7 +411,9 @@ int ttm_tt_populate(struct ttm_device *bdev,
 	ttm->page_flags |= TTM_TT_FLAG_PRIV_POPULATED;
 	ttm->page_flags &= ~TTM_TT_FLAG_BACKED_UP;
 	if (unlikely(ttm->page_flags & TTM_TT_FLAG_SWAPPED)) {
+		ttm_pool_sync_swap(ttm, true);
 		ret = ttm_tt_swapin(ttm);
+		ttm_pool_sync_swap(ttm, false);
 		if (unlikely(ret != 0)) {
 			ttm_tt_unpopulate(bdev, ttm);
 			return ret;
