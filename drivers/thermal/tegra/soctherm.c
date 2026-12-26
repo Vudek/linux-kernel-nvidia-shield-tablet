@@ -623,7 +623,7 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
 				continue;
 
 			cdev = ts->throt_cfgs[i].cdev;
-			if (thermal_trip_is_bound_to_cdev(tz, trip, cdev))
+			if (__thermal_trip_is_bound_to_cdev(tz, trip, cdev))
 				stc = find_throttle_cfg_by_name(ts, cdev->type);
 			else
 				continue;
@@ -635,28 +635,14 @@ static int tegra_thermctl_set_trip_temp(struct thermal_zone_device *tz,
 	return 0;
 }
 
-static void thermal_irq_enable(struct tegra_thermctl_zone *zn)
+static void thermal_irq_set_bits(struct tegra_soctherm *ts, u32 reg, u32 mask)
 {
-	u32 r;
+	u32 val;
 
-	/* multiple zones could be handling and setting trips at once */
-	mutex_lock(&zn->ts->thermctl_lock);
-	r = readl(zn->ts->regs + THERMCTL_INTR_ENABLE);
-	r = REG_SET_MASK(r, zn->sg->thermctl_isr_mask, TH_INTR_UP_DN_EN);
-	writel(r, zn->ts->regs + THERMCTL_INTR_ENABLE);
-	mutex_unlock(&zn->ts->thermctl_lock);
-}
-
-static void thermal_irq_disable(struct tegra_thermctl_zone *zn)
-{
-	u32 r;
-
-	/* multiple zones could be handling and setting trips at once */
-	mutex_lock(&zn->ts->thermctl_lock);
-	r = readl(zn->ts->regs + THERMCTL_INTR_DISABLE);
-	r = REG_SET_MASK(r, zn->sg->thermctl_isr_mask, 0);
-	writel(r, zn->ts->regs + THERMCTL_INTR_DISABLE);
-	mutex_unlock(&zn->ts->thermctl_lock);
+	mutex_lock(&ts->thermctl_lock);
+	val = readl(ts->regs + reg);
+	writel(val | mask, ts->regs + reg);
+	mutex_unlock(&ts->thermctl_lock);
 }
 
 static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int hi)
@@ -664,7 +650,8 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int 
 	struct tegra_thermctl_zone *zone = thermal_zone_device_priv(tz);
 	u32 r;
 
-	thermal_irq_disable(zone);
+	thermal_irq_set_bits(zone->ts, THERMCTL_INTR_DISABLE,
+			     zone->sg->thermctl_isr_mask);
 
 	r = readl(zone->ts->regs + zone->sg->thermctl_lvl0_offset);
 	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 0);
@@ -679,7 +666,8 @@ static int tegra_thermctl_set_trips(struct thermal_zone_device *tz, int lo, int 
 	r = REG_SET_MASK(r, THERMCTL_LVL0_CPU0_EN_MASK, 1);
 	writel(r, zone->ts->regs + zone->sg->thermctl_lvl0_offset);
 
-	thermal_irq_enable(zone);
+	thermal_irq_set_bits(zone->ts, THERMCTL_INTR_ENABLE,
+			     zone->sg->thermctl_isr_mask);
 
 	return 0;
 }
@@ -824,11 +812,9 @@ static irqreturn_t soctherm_thermal_isr_thread(int irq, void *dev_id)
 	st = readl(ts->regs + THERMCTL_INTR_STATUS);
 
 	/* Keep unhandled levels masked without silencing level 0. */
-	if (st & TH_INTR_IGNORE_MASK) {
-		mutex_lock(&ts->thermctl_lock);
-		writel(st & TH_INTR_IGNORE_MASK, ts->regs + THERMCTL_INTR_DISABLE);
-		mutex_unlock(&ts->thermctl_lock);
-	}
+	if (st & TH_INTR_IGNORE_MASK)
+		thermal_irq_set_bits(ts, THERMCTL_INTR_DISABLE,
+				     st & TH_INTR_IGNORE_MASK);
 
 	/* deliberately clear expected interrupts handled in SW */
 	cp |= st & TH_INTR_CD0_MASK;
