@@ -800,26 +800,6 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
 	return 0;
 }
 
-static irqreturn_t soctherm_thermal_isr(int irq, void *dev_id)
-{
-	struct tegra_soctherm *ts = dev_id;
-	u32 r;
-
-	/* Case for no lock:
-	 * Although interrupts are enabled in set_trips, there is still no need
-	 * to lock here because the interrupts are disabled before programming
-	 * new trip points. Hence there cant be a interrupt on the same sensor.
-	 * An interrupt can however occur on a sensor while trips are being
-	 * programmed on a different one. This beign a LEVEL interrupt won't
-	 * cause a new interrupt but this is taken care of by the re-reading of
-	 * the STATUS register in the thread function.
-	 */
-	r = readl(ts->regs + THERMCTL_INTR_STATUS);
-	writel(r, ts->regs + THERMCTL_INTR_DISABLE);
-
-	return IRQ_WAKE_THREAD;
-}
-
 /**
  * soctherm_thermal_isr_thread() - Handles a thermal interrupt request
  * @irq:       The interrupt number being requested; not used
@@ -832,8 +812,6 @@ static irqreturn_t soctherm_thermal_isr(int irq, void *dev_id)
  *
  * An error is logged if any unexpected interrupt bits are set.
  *
- * Disabled interrupts are re-enabled.
- *
  * Return: %IRQ_HANDLED. Interrupt was handled and no further processing
  * is needed.
  */
@@ -844,6 +822,13 @@ static irqreturn_t soctherm_thermal_isr_thread(int irq, void *dev_id)
 	u32 st, ex = 0, cp = 0, gp = 0, pl = 0, me = 0;
 
 	st = readl(ts->regs + THERMCTL_INTR_STATUS);
+
+	/* Keep unhandled levels masked without silencing level 0. */
+	if (st & TH_INTR_IGNORE_MASK) {
+		mutex_lock(&ts->thermctl_lock);
+		writel(st & TH_INTR_IGNORE_MASK, ts->regs + THERMCTL_INTR_DISABLE);
+		mutex_unlock(&ts->thermctl_lock);
+	}
 
 	/* deliberately clear expected interrupts handled in SW */
 	cp |= st & TH_INTR_CD0_MASK;
@@ -2003,9 +1988,14 @@ static int soctherm_interrupts_init(struct platform_device *pdev,
 		return 0;
 	}
 
+	/*
+	 * IRQF_ONESHOT masks the level IRQ until the thread clears status.
+	 * The core can skip set_trips() if the window did not change, so
+	 * do not mask individual threshold sources on interrupt entry.
+	 */
 	ret = devm_request_threaded_irq(&pdev->dev,
 					tegra->thermal_irq,
-					soctherm_thermal_isr,
+					NULL,
 					soctherm_thermal_isr_thread,
 					IRQF_ONESHOT,
 					dev_name(&pdev->dev),
