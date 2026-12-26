@@ -80,6 +80,21 @@ struct tegra_dc_soc_info {
 	bool has_cmu;
 };
 
+#define CMU_LUT1_SIZE		256
+#define CMU_LUT2_SIZE		960
+
+/* Tegra124 colour management unit */
+struct tegra_dc_cmu {
+	spinlock_t lock; /* protects everything below and the registers */
+	bool pending; /* the vblank interrupt writes the rest */
+	bool lut1_loaded;
+	bool csc_dirty;
+	u16 csc[9];
+	unsigned int pos;
+	u8 lut2[CMU_LUT2_SIZE][3];
+	u16 lut2_hw[CMU_LUT2_SIZE][3]; /* 0xffff if unknown */
+};
+
 struct tegra_dc {
 	struct host1x_client client;
 	struct host1x_syncpt *syncpt;
@@ -109,8 +124,7 @@ struct tegra_dc {
 	u64 *cmu_output_lut;
 	dma_addr_t cmu_output_lut_phys;
 
-	/* CMU RAM contents are lost when the controller is reset or power-gated */
-	bool cmu_loaded;
+	struct tegra_dc_cmu *cmu;
 };
 
 static inline struct tegra_dc *
@@ -315,8 +329,6 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define DC_COM_CMU_LUT2				0x337
 #define  CMU_LUT2_ADDR(x)	(((x) & 0x3ff) << 0)
 #define  CMU_LUT2_DATA(x)	(((x) & 0xff) << 16)
-#define CMU_LUT1_SIZE		256
-#define CMU_LUT2_SIZE		960
 
 #define DC_COM_RG_UNDERFLOW			0x365
 #define  UNDERFLOW_MODE_RED      (1 << 8)

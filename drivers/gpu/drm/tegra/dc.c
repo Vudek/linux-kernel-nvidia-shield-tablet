@@ -2096,6 +2096,9 @@ static void tegra_dc_disable_vblank(struct drm_crtc *crtc)
  */
 #define TEGRA_DC_GAMMA_SIZE	256
 
+/* Keeps the vblank interrupt short, and all 2880 entries take 8 frames */
+#define TEGRA_DC_CMU_WRITES_PER_VBLANK	360
+
 static u16 tegra_dc_lut_channel(const struct drm_color_lut *entry,
 				unsigned int channel)
 {
@@ -2128,19 +2131,7 @@ static u8 tegra_dc_cmu_gamma(const struct drm_color_lut *lut, unsigned int size,
 	return DIV_ROUND_CLOSEST(val * 255, 65535);
 }
 
-static bool tegra_dc_lut_is_grey(const struct drm_color_lut *lut,
-				 unsigned int size)
-{
-	unsigned int i;
-
-	for (i = 0; i < size; i++)
-		if (lut[i].red != lut[i].green || lut[i].red != lut[i].blue)
-			return false;
-
-	return true;
-}
-
-static void tegra_dc_cmu_load_lut1(struct tegra_dc *dc)
+static void tegra_dc_cmu_write_lut1(struct tegra_dc *dc)
 {
 	unsigned int i;
 
@@ -2152,83 +2143,166 @@ static void tegra_dc_cmu_load_lut1(struct tegra_dc *dc)
 				DC_COM_CMU_LUT1);
 }
 
-static void tegra_dc_cmu_load_lut2(struct tegra_dc *dc,
-				   const struct drm_property_blob *blob)
+/*
+ * Write up to @budget entries of LUT2 that differ from the hardware. The first
+ * pass writes the entries that are the same for all channels, the others one
+ * channel each. Returns true when everything is written.
+ */
+static bool tegra_dc_cmu_write(struct tegra_dc *dc, unsigned int budget)
 {
-	const struct drm_color_lut *lut = blob ? blob->data : NULL;
-	unsigned int size = blob ? drm_color_lut_size(blob) : 0;
-	unsigned int channels = 3, c, i, v;
-	u8 out;
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	unsigned int pass, i, c;
+	int selected = -1;
 
-	if (!lut || tegra_dc_lut_is_grey(lut, size))
-		channels = 1;
+	lockdep_assert_held(&cmu->lock);
 
-	for (c = 0; c < channels; c++) {
-		tegra_dc_writel(dc, CMU_LUT2_WR_MASK(channels == 1 ? CMU_LUT_WR_ALL : c + 1),
-				DC_COM_CMU_LUT_MASK);
+	if (cmu->csc_dirty) {
+		/* KRR, KGR, KBR, KRG, ... are consecutive and in CTM order */
+		for (i = 0; i < ARRAY_SIZE(cmu->csc); i++)
+			tegra_dc_writel(dc, cmu->csc[i], DC_COM_CMU_CSC_KRR + i);
+		cmu->csc_dirty = false;
+	}
 
-		for (i = 0; i < CMU_LUT2_SIZE; i++) {
-			v = tegra_dc_cmu_lut2_input(i);
+	for (; cmu->pos < 4 * CMU_LUT2_SIZE; cmu->pos++) {
+		const u8 *want;
+		u16 *hw;
 
-			if (lut)
-				out = tegra_dc_cmu_gamma(lut, size, c, v);
-			else
-				out = DIV_ROUND_CLOSEST(v * 255, 4095);
+		pass = cmu->pos / CMU_LUT2_SIZE;
+		i = cmu->pos % CMU_LUT2_SIZE;
+		want = cmu->lut2[i];
+		hw = cmu->lut2_hw[i];
 
-			tegra_dc_writel(dc, CMU_LUT2_ADDR(i) | CMU_LUT2_DATA(out),
-					DC_COM_CMU_LUT2);
+		if (pass == 0) {
+			if (want[0] != want[1] || want[0] != want[2] ||
+			    (want[0] == hw[0] && want[0] == hw[1] && want[0] == hw[2]))
+				continue;
+		} else if (want[pass - 1] == hw[pass - 1]) {
+			continue;
 		}
-	}
 
-	tegra_dc_writel(dc, CMU_LUT2_WR_MASK(CMU_LUT_WR_ALL), DC_COM_CMU_LUT_MASK);
-}
+		if (!budget--)
+			return false;
 
-static void tegra_dc_cmu_load_csc(struct tegra_dc *dc,
-				  const struct drm_property_blob *blob)
-{
-	const struct drm_color_ctm *ctm = blob ? blob->data : NULL;
-	unsigned int i;
-	u32 k;
+		/* 0 writes all channels */
+		if (selected != pass) {
+			tegra_dc_writel(dc, CMU_LUT2_WR_MASK(pass), DC_COM_CMU_LUT_MASK);
+			selected = pass;
+		}
 
-	/* KRR, KGR, KBR, KRG, ... are consecutive and in CTM order */
-	for (i = 0; i < 9; i++) {
-		if (ctm)
-			k = drm_color_ctm_s31_32_to_qm_n(ctm->matrix[i], 2, 8) & 0x3ff;
+		c = pass ? pass - 1 : 0;
+		tegra_dc_writel(dc, CMU_LUT2_ADDR(i) | CMU_LUT2_DATA(want[c]),
+				DC_COM_CMU_LUT2);
+		if (pass)
+			hw[c] = want[c];
 		else
-			k = (i % 4 == 0) ? 0x100 : 0;
-
-		tegra_dc_writel(dc, k, DC_COM_CMU_CSC_KRR + i);
+			hw[0] = hw[1] = hw[2] = want[0];
 	}
+
+	return true;
 }
 
 /*
- * The LUT and CSC RAMs are single-buffered and host writes win over scanout,
- * so a reload while the CMU is in use starts right after a vblank to keep the
- * writes in (or close to) the blanking period; not on the enable path, where
- * vblank interrupts are still off and the controller has just been reset. CMU_ENABLE itself is latched
- * with the next GENERAL_ACT_REQ, i.e. in tegra_crtc_atomic_flush().
+ * The LUT and CSC RAMs are single-buffered, so only change them during vertical
+ * blanking while the CMU is in use. The interrupt that starts it calls this. A
+ * large change takes several frames, as the blanking period is too short for
+ * all entries.
  */
-static void tegra_dc_cmu_update(struct tegra_dc *dc,
-				struct drm_crtc_state *state, bool reload,
-				bool may_wait)
+static void tegra_dc_cmu_vblank(struct tegra_dc *dc)
 {
-	bool enable = state->gamma_lut || state->ctm;
-	u32 value;
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	bool done = false;
 
-	if (!dc->soc->has_cmu)
+	if (!cmu)
 		return;
 
-	if (enable && (reload || !dc->cmu_loaded)) {
+	spin_lock(&cmu->lock);
+	if (cmu->pending && tegra_dc_cmu_write(dc, TEGRA_DC_CMU_WRITES_PER_VBLANK)) {
+		cmu->pending = false;
+		done = true;
+	}
+	spin_unlock(&cmu->lock);
+
+	if (done)
+		drm_crtc_vblank_put(&dc->base);
+}
+
+/* Writes what's left of the update now, or drops it if @write isn't set. */
+static void tegra_dc_cmu_finish(struct tegra_dc *dc, bool write)
+{
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&cmu->lock, flags);
+	if (write)
+		tegra_dc_cmu_write(dc, UINT_MAX);
+	pending = cmu->pending;
+	cmu->pending = false;
+	spin_unlock_irqrestore(&cmu->lock, flags);
+
+	if (pending)
+		drm_crtc_vblank_put(&dc->base);
+}
+
+static void tegra_dc_cmu_set(struct tegra_dc *dc, struct drm_crtc_state *state)
+{
+	const struct drm_color_lut *lut = state->gamma_lut ? state->gamma_lut->data : NULL;
+	unsigned int size = lut ? drm_color_lut_size(state->gamma_lut) : 0;
+	const struct drm_color_ctm *ctm = state->ctm ? state->ctm->data : NULL;
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	unsigned int i, c, v;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cmu->lock, flags);
+
+	for (i = 0; i < ARRAY_SIZE(cmu->csc); i++) {
+		if (ctm)
+			cmu->csc[i] = drm_color_ctm_s31_32_to_qm_n(ctm->matrix[i], 2, 8) & 0x3ff;
+		else
+			cmu->csc[i] = (i % 4 == 0) ? 0x100 : 0;
+	}
+	cmu->csc_dirty = true;
+
+	for (i = 0; i < CMU_LUT2_SIZE; i++) {
+		v = tegra_dc_cmu_lut2_input(i);
+
+		for (c = 0; c < 3; c++)
+			cmu->lut2[i][c] = lut ? tegra_dc_cmu_gamma(lut, size, c, v) :
+						DIV_ROUND_CLOSEST(v * 255, 4095);
+	}
+	cmu->pos = 0;
+
+	spin_unlock_irqrestore(&cmu->lock, flags);
+}
+
+/*
+ * CMU_ENABLE is double-buffered. The commit that follows latches it together
+ * with the rest of the state.
+ */
+static void tegra_dc_cmu_update(struct tegra_dc *dc, struct drm_crtc_state *state)
+{
+	bool enable = state->gamma_lut || state->ctm;
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	unsigned long flags;
+	u32 value;
+
+	if (enable) {
+		tegra_dc_cmu_set(dc, state);
+
 		value = tegra_dc_readl_active(dc, DC_DISP_DISP_COLOR_CONTROL);
-		if (may_wait && (value & CMU_ENABLE_ENABLE))
-			drm_crtc_wait_one_vblank(&dc->base);
-
-		if (!dc->cmu_loaded)
-			tegra_dc_cmu_load_lut1(dc);
-
-		tegra_dc_cmu_load_csc(dc, state->ctm);
-		tegra_dc_cmu_load_lut2(dc, state->gamma_lut);
-		dc->cmu_loaded = true;
+		if (!(value & CMU_ENABLE_ENABLE)) {
+			/* not in use, so it can be written at any time */
+			if (!cmu->lut1_loaded) {
+				tegra_dc_cmu_write_lut1(dc);
+				cmu->lut1_loaded = true;
+			}
+			tegra_dc_cmu_finish(dc, true);
+		} else if (!READ_ONCE(cmu->pending) &&
+			   !drm_crtc_vblank_get(&dc->base)) {
+			spin_lock_irqsave(&cmu->lock, flags);
+			cmu->pending = true;
+			spin_unlock_irqrestore(&cmu->lock, flags);
+		}
 	}
 
 	value = tegra_dc_readl(dc, DC_DISP_DISP_COLOR_CONTROL);
@@ -2239,9 +2313,16 @@ static void tegra_dc_cmu_update(struct tegra_dc *dc,
 	tegra_dc_writel(dc, value, DC_DISP_DISP_COLOR_CONTROL);
 }
 
+/* The controller was reset, so the RAMs have to be written again. */
+static void tegra_dc_cmu_reset(struct tegra_dc *dc)
+{
+	dc->cmu->lut1_loaded = false;
+	memset(dc->cmu->lut2_hw, 0xff, sizeof(dc->cmu->lut2_hw));
+}
+
 static int tegra_dc_cmu_check(struct tegra_dc *dc, struct drm_crtc_state *state)
 {
-	if (!dc->soc->has_cmu || !state->gamma_lut)
+	if (!dc->cmu || !state->gamma_lut)
 		return 0;
 
 	if (drm_color_lut_size(state->gamma_lut) != TEGRA_DC_GAMMA_SIZE)
@@ -2581,6 +2662,9 @@ static void tegra_crtc_atomic_disable(struct drm_crtc *crtc,
 		tegra_dc_writel(dc, value, DC_CMD_DISPLAY_POWER_CONTROL);
 	}
 
+	if (dc->cmu)
+		tegra_dc_cmu_finish(dc, false);
+
 	tegra_dc_stats_reset(&dc->stats);
 	drm_crtc_vblank_off(crtc);
 
@@ -2731,8 +2815,10 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
 		tegra_dc_writel(dc, value, DC_DISP_SHIFT_CLOCK_OPTIONS);
 	}
 
-	dc->cmu_loaded = false;
-	tegra_dc_cmu_update(dc, crtc->state, true, false);
+	if (dc->cmu) {
+		tegra_dc_cmu_reset(dc);
+		tegra_dc_cmu_update(dc, crtc->state);
+	}
 
 	tegra_dc_commit(dc);
 
@@ -2747,14 +2833,10 @@ static void tegra_crtc_atomic_begin(struct drm_crtc *crtc,
 
 	tegra_crtc_update_memory_bandwidth(crtc, state, true);
 
-	/*
-	 * Before the event is armed, as a reload may wait for one vblank. A
-	 * modeset already loaded the CMU in tegra_crtc_atomic_enable().
-	 */
-	if (crtc->state->active)
-		tegra_dc_cmu_update(dc, crtc->state,
-				    crtc->state->color_mgmt_changed &&
-				    !drm_atomic_crtc_needs_modeset(crtc->state), true);
+	/* a modeset does this in tegra_crtc_atomic_enable() */
+	if (dc->cmu && crtc->state->active && crtc->state->color_mgmt_changed &&
+	    !drm_atomic_crtc_needs_modeset(crtc->state))
+		tegra_dc_cmu_update(dc, crtc->state);
 
 	if (crtc->state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -3105,6 +3187,7 @@ static irqreturn_t tegra_dc_irq(int irq, void *data)
 		/*
 		dev_dbg(dc->dev, "%s(): vertical blank\n", __func__);
 		*/
+		tegra_dc_cmu_vblank(dc);
 		drm_crtc_handle_vblank(&dc->base);
 		dc->stats.vblank_total++;
 		dc->stats.vblank++;
@@ -3238,7 +3321,18 @@ static int tegra_dc_init(struct host1x_client *client)
 	drm_crtc_helper_add(&dc->base, &tegra_crtc_helper_funcs);
 
 	if (dc->soc->has_cmu) {
-		drm_mode_crtc_set_gamma_size(&dc->base, TEGRA_DC_GAMMA_SIZE);
+		dc->cmu = devm_kzalloc(dc->dev, sizeof(*dc->cmu), GFP_KERNEL);
+		if (!dc->cmu) {
+			err = -ENOMEM;
+			goto cleanup;
+		}
+
+		spin_lock_init(&dc->cmu->lock);
+
+		err = drm_mode_crtc_set_gamma_size(&dc->base, TEGRA_DC_GAMMA_SIZE);
+		if (err < 0)
+			goto cleanup;
+
 		drm_crtc_enable_color_mgmt(&dc->base, 0, true, TEGRA_DC_GAMMA_SIZE);
 	}
 
