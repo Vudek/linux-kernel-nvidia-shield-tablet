@@ -127,6 +127,13 @@
 #define NVQUIRK_HAS_ANDROID_GPT_SECTOR			BIT(11)
 #define NVQUIRK_PROGRAM_STREAMID			BIT(12)
 
+/*
+ * NVQUIRK_SDR50_USES_SDR104 is for SoC's that may misalign read data when the
+ * controller stops the card clock in SDR50 mode, and need to be set to SDR104
+ * for it (Tegra K1 erratum MMC-2).
+ */
+#define NVQUIRK_SDR50_USES_SDR104			BIT(13)
+
 /* SDMMC CQE Base Address for Tegra Host Ver 4.1 and Higher */
 #define SDHCI_TEGRA_CQE_BASE_ADDR			0xF000
 
@@ -1050,7 +1057,11 @@ static void tegra_sdhci_set_uhs_signaling(struct sdhci_host *host,
 
 	host->tuning_loop_count = (iter == TRIES_128) ? 128 : 256;
 
-	sdhci_set_uhs_signaling(host, timing);
+	if (timing == MMC_TIMING_UHS_SDR50 &&
+	    (tegra_host->soc_data->nvquirks & NVQUIRK_SDR50_USES_SDR104))
+		sdhci_set_uhs_signaling(host, MMC_TIMING_UHS_SDR104);
+	else
+		sdhci_set_uhs_signaling(host, timing);
 
 	tegra_sdhci_pad_autocalib(host);
 
@@ -1465,7 +1476,8 @@ static const struct sdhci_pltfm_data sdhci_tegra124_pdata = {
 static const struct sdhci_tegra_soc_data soc_data_tegra124 = {
 	.pdata = &sdhci_tegra124_pdata,
 	.dma_mask = DMA_BIT_MASK(34),
-	.nvquirks = NVQUIRK_HAS_ANDROID_GPT_SECTOR,
+	.nvquirks = NVQUIRK_HAS_ANDROID_GPT_SECTOR |
+		    NVQUIRK_SDR50_USES_SDR104,
 };
 
 static const struct sdhci_ops tegra210_sdhci_ops = {
