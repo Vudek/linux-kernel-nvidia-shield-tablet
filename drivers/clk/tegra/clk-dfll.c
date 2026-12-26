@@ -884,7 +884,8 @@ static void dfll_set_frequency_request(struct tegra_dfll *td,
 	int force_val;
 	int coef = 128; /* FIXME: td->cg_scale? */
 
-	force_val = (req->lut_index - td->lut_safe) * coef / td->cg;
+	/* cg is unsigned: without the cast a negative offset turns positive */
+	force_val = (req->lut_index - td->lut_safe) * coef / (int)td->cg;
 	force_val = clamp(force_val, FORCE_MIN, FORCE_MAX);
 
 	val |= req->mult_bits << DFLL_FREQ_REQ_MULT_SHIFT;
