@@ -396,6 +396,8 @@ CONFIG_IIO=y
 CONFIG_SUSPEND=n
 # Fun fact : brcmfmac breaks if you try to ALSO disable hibernation.
 CONFIG_HIBERNATION=y
+# Let idle CPUs sleep: run the work that isn't tied to a CPU on any of them.
+CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y
 
 # LTO
 CONFIG_LTO_CLANG=y
