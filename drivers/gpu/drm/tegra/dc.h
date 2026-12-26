@@ -90,7 +90,8 @@ struct tegra_dc_cmu {
 	bool lut1_loaded;
 	bool csc_dirty;
 	u16 csc[9];
-	unsigned int pos;
+	unsigned int block; /* the next one to write */
+	unsigned int limit_us; /* time for the writes in each vblank */
 	u8 lut2[CMU_LUT2_SIZE][3];
 	u16 lut2_hw[CMU_LUT2_SIZE][3]; /* 0xffff if unknown */
 };
@@ -248,6 +249,7 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define WIN_A_OF_INT             (1 << 14)
 #define WIN_B_OF_INT             (1 << 15)
 #define WIN_C_OF_INT             (1 << 16)
+#define CMU_LUT_CONFLICT_INT     (1 << 22)
 #define HEAD_UF_INT              (1 << 23)
 #define SD3_BUCKET_WALK_DONE_INT (1 << 24)
 #define DSC_OBUF_UF_INT          (1 << 26)
@@ -575,6 +577,9 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define CURSOR_SRC_BLEND_K1_TIMES_SRC		(1 << 8)
 #define CURSOR_SRC_BLEND_MASK			(3 << 8)
 #define CURSOR_ALPHA				0xff
+
+#define DC_DISP_DISPLAY_DBG_TIMING		0x4f6
+#define DBG_TIMING_V_BLANK (1 << 15)
 
 #define DC_WIN_CORE_ACT_CONTROL 0x50e
 #define  VCOUNTER (0 << 0)

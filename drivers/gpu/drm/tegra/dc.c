@@ -2096,8 +2096,12 @@ static void tegra_dc_disable_vblank(struct drm_crtc *crtc)
  */
 #define TEGRA_DC_GAMMA_SIZE	256
 
-/* Keeps the vblank interrupt short, and all 2880 entries take 8 frames */
-#define TEGRA_DC_CMU_WRITES_PER_VBLANK	360
+/* Entries that are written together, about 10 us of register writes */
+#define TEGRA_DC_CMU_BLOCK		8
+#define TEGRA_DC_CMU_BLOCKS		(CMU_LUT2_SIZE / TEGRA_DC_CMU_BLOCK)
+
+/* Keeps the vblank interrupt short on displays with a long blanking period */
+#define TEGRA_DC_CMU_MAX_US		100
 
 static u16 tegra_dc_lut_channel(const struct drm_color_lut *entry,
 				unsigned int channel)
@@ -2144,15 +2148,63 @@ static void tegra_dc_cmu_write_lut1(struct tegra_dc *dc)
 }
 
 /*
- * Write up to @budget entries of LUT2 that differ from the hardware. The first
- * pass writes the entries that are the same for all channels, the others one
- * channel each. Returns true when everything is written.
+ * Write the entries of one block that differ from the hardware. The first pass
+ * writes the entries that are the same for all channels, the others one channel
+ * each. Returns whether there was any.
  */
-static bool tegra_dc_cmu_write(struct tegra_dc *dc, unsigned int budget)
+static bool tegra_dc_cmu_write_block(struct tegra_dc *dc, unsigned int block)
 {
 	struct tegra_dc_cmu *cmu = dc->cmu;
-	unsigned int pass, i, c;
-	int selected = -1;
+	unsigned int pass, i, c, first = block * TEGRA_DC_CMU_BLOCK;
+	bool written = false;
+
+	for (pass = 0; pass < 4; pass++) {
+		bool selected = false;
+
+		c = pass ? pass - 1 : 0;
+
+		for (i = first; i < first + TEGRA_DC_CMU_BLOCK; i++) {
+			const u8 *want = cmu->lut2[i];
+			u16 *hw = cmu->lut2_hw[i];
+
+			if (pass == 0) {
+				if (want[0] != want[1] || want[0] != want[2] ||
+				    (want[0] == hw[0] && want[0] == hw[1] && want[0] == hw[2]))
+					continue;
+			} else if (want[c] == hw[c]) {
+				continue;
+			}
+
+			/* 0 writes all channels */
+			if (!selected) {
+				tegra_dc_writel(dc, CMU_LUT2_WR_MASK(pass), DC_COM_CMU_LUT_MASK);
+				selected = true;
+			}
+
+			tegra_dc_writel(dc, CMU_LUT2_ADDR(i) | CMU_LUT2_DATA(want[c]),
+					DC_COM_CMU_LUT2);
+			if (pass)
+				hw[c] = want[c];
+			else
+				hw[0] = hw[1] = hw[2] = want[0];
+			written = true;
+		}
+	}
+
+	return written;
+}
+
+/*
+ * Write what changed, for up to @limit_us and only until blanking ends, or
+ * everything if @limit_us is 0. At least one block is written each time. If this
+ * stops early, every entry has either the old or the new colour, but never a
+ * mix of channels. Returns true when everything is written.
+ */
+static bool tegra_dc_cmu_write(struct tegra_dc *dc, unsigned int limit_us)
+{
+	ktime_t end = ktime_add_us(ktime_get(), limit_us);
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	unsigned int i;
 
 	lockdep_assert_held(&cmu->lock);
 
@@ -2163,42 +2215,17 @@ static bool tegra_dc_cmu_write(struct tegra_dc *dc, unsigned int budget)
 		cmu->csc_dirty = false;
 	}
 
-	for (; cmu->pos < 4 * CMU_LUT2_SIZE; cmu->pos++) {
-		const u8 *want;
-		u16 *hw;
-
-		pass = cmu->pos / CMU_LUT2_SIZE;
-		i = cmu->pos % CMU_LUT2_SIZE;
-		want = cmu->lut2[i];
-		hw = cmu->lut2_hw[i];
-
-		if (pass == 0) {
-			if (want[0] != want[1] || want[0] != want[2] ||
-			    (want[0] == hw[0] && want[0] == hw[1] && want[0] == hw[2]))
-				continue;
-		} else if (want[pass - 1] == hw[pass - 1]) {
+	while (cmu->block < TEGRA_DC_CMU_BLOCKS) {
+		if (!tegra_dc_cmu_write_block(dc, cmu->block++) || !limit_us)
 			continue;
-		}
 
-		if (!budget--)
-			return false;
-
-		/* 0 writes all channels */
-		if (selected != pass) {
-			tegra_dc_writel(dc, CMU_LUT2_WR_MASK(pass), DC_COM_CMU_LUT_MASK);
-			selected = pass;
-		}
-
-		c = pass ? pass - 1 : 0;
-		tegra_dc_writel(dc, CMU_LUT2_ADDR(i) | CMU_LUT2_DATA(want[c]),
-				DC_COM_CMU_LUT2);
-		if (pass)
-			hw[c] = want[c];
-		else
-			hw[0] = hw[1] = hw[2] = want[0];
+		/* The read also waits for the writes, so that the time is right. */
+		if (!(tegra_dc_readl(dc, DC_DISP_DISPLAY_DBG_TIMING) & DBG_TIMING_V_BLANK) ||
+		    ktime_after(ktime_get(), end))
+			break;
 	}
 
-	return true;
+	return cmu->block == TEGRA_DC_CMU_BLOCKS;
 }
 
 /*
@@ -2216,7 +2243,7 @@ static void tegra_dc_cmu_vblank(struct tegra_dc *dc)
 		return;
 
 	spin_lock(&cmu->lock);
-	if (cmu->pending && tegra_dc_cmu_write(dc, TEGRA_DC_CMU_WRITES_PER_VBLANK)) {
+	if (cmu->pending && tegra_dc_cmu_write(dc, cmu->limit_us)) {
 		cmu->pending = false;
 		done = true;
 	}
@@ -2224,6 +2251,24 @@ static void tegra_dc_cmu_vblank(struct tegra_dc *dc)
 
 	if (done)
 		drm_crtc_vblank_put(&dc->base);
+}
+
+/*
+ * The hardware used a table while it was written, which can show as a glitch.
+ * The write itself is not lost. Stop earlier from now on.
+ */
+static void tegra_dc_cmu_conflict(struct tegra_dc *dc)
+{
+	struct tegra_dc_cmu *cmu = dc->cmu;
+
+	if (!cmu)
+		return;
+
+	spin_lock(&cmu->lock);
+	cmu->limit_us = max(cmu->limit_us / 2, 1);
+	dev_warn_ratelimited(dc->dev, "colour table written during scanout, limit is now %u us\n",
+			     cmu->limit_us);
+	spin_unlock(&cmu->lock);
 }
 
 /* Writes what's left of the update now, or drops it if @write isn't set. */
@@ -2234,8 +2279,13 @@ static void tegra_dc_cmu_finish(struct tegra_dc *dc, bool write)
 	bool pending;
 
 	spin_lock_irqsave(&cmu->lock, flags);
-	if (write)
-		tegra_dc_cmu_write(dc, UINT_MAX);
+	if (write) {
+		if (!cmu->lut1_loaded) {
+			tegra_dc_cmu_write_lut1(dc);
+			cmu->lut1_loaded = true;
+		}
+		tegra_dc_cmu_write(dc, 0);
+	}
 	pending = cmu->pending;
 	cmu->pending = false;
 	spin_unlock_irqrestore(&cmu->lock, flags);
@@ -2270,7 +2320,7 @@ static void tegra_dc_cmu_set(struct tegra_dc *dc, struct drm_crtc_state *state)
 			cmu->lut2[i][c] = lut ? tegra_dc_cmu_gamma(lut, size, c, v) :
 						DIV_ROUND_CLOSEST(v * 255, 4095);
 	}
-	cmu->pos = 0;
+	cmu->block = 0;
 
 	spin_unlock_irqrestore(&cmu->lock, flags);
 }
@@ -2292,16 +2342,19 @@ static void tegra_dc_cmu_update(struct tegra_dc *dc, struct drm_crtc_state *stat
 		value = tegra_dc_readl_active(dc, DC_DISP_DISP_COLOR_CONTROL);
 		if (!(value & CMU_ENABLE_ENABLE)) {
 			/* not in use, so it can be written at any time */
-			if (!cmu->lut1_loaded) {
-				tegra_dc_cmu_write_lut1(dc);
-				cmu->lut1_loaded = true;
-			}
 			tegra_dc_cmu_finish(dc, true);
-		} else if (!READ_ONCE(cmu->pending) &&
-			   !drm_crtc_vblank_get(&dc->base)) {
-			spin_lock_irqsave(&cmu->lock, flags);
-			cmu->pending = true;
-			spin_unlock_irqrestore(&cmu->lock, flags);
+		} else if (!READ_ONCE(cmu->pending)) {
+			int err = drm_crtc_vblank_get(&dc->base);
+
+			if (err) {
+				/* a glitch is better than wrong colours */
+				dev_warn(dc->dev, "no vblank for the colour tables: %d\n", err);
+				tegra_dc_cmu_finish(dc, true);
+			} else {
+				spin_lock_irqsave(&cmu->lock, flags);
+				cmu->pending = true;
+				spin_unlock_irqrestore(&cmu->lock, flags);
+			}
 		}
 	}
 
@@ -2314,10 +2367,19 @@ static void tegra_dc_cmu_update(struct tegra_dc *dc, struct drm_crtc_state *stat
 }
 
 /* The controller was reset, so the RAMs have to be written again. */
-static void tegra_dc_cmu_reset(struct tegra_dc *dc)
+static void tegra_dc_cmu_reset(struct tegra_dc *dc, const struct drm_display_mode *mode)
 {
-	dc->cmu->lut1_loaded = false;
-	memset(dc->cmu->lut2_hw, 0xff, sizeof(dc->cmu->lut2_hw));
+	unsigned int blank_us = (mode->vtotal - mode->vdisplay) * mode->htotal *
+				1000 / mode->clock;
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cmu->lock, flags);
+	cmu->lut1_loaded = false;
+	memset(cmu->lut2_hw, 0xff, sizeof(cmu->lut2_hw));
+	/* the interrupt can come late, so leave half of the blanking period */
+	cmu->limit_us = clamp(blank_us / 2, 1, TEGRA_DC_CMU_MAX_US);
+	spin_unlock_irqrestore(&cmu->lock, flags);
 }
 
 static int tegra_dc_cmu_check(struct tegra_dc *dc, struct drm_crtc_state *state)
@@ -2750,6 +2812,8 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
 
 		value = WIN_A_UF_INT | WIN_B_UF_INT | WIN_C_UF_INT |
 			WIN_A_OF_INT | WIN_B_OF_INT | WIN_C_OF_INT;
+		if (dc->cmu)
+			value |= CMU_LUT_CONFLICT_INT;
 		tegra_dc_writel(dc, value, DC_CMD_INT_POLARITY);
 
 		/* initialize timer */
@@ -2763,10 +2827,14 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
 
 		value = VBLANK_INT | WIN_A_UF_INT | WIN_B_UF_INT | WIN_C_UF_INT |
 			WIN_A_OF_INT | WIN_B_OF_INT | WIN_C_OF_INT;
+		if (dc->cmu)
+			value |= CMU_LUT_CONFLICT_INT;
 		tegra_dc_writel(dc, value, DC_CMD_INT_ENABLE);
 
 		value = WIN_A_UF_INT | WIN_B_UF_INT | WIN_C_UF_INT |
 			WIN_A_OF_INT | WIN_B_OF_INT | WIN_C_OF_INT;
+		if (dc->cmu)
+			value |= CMU_LUT_CONFLICT_INT;
 		tegra_dc_writel(dc, value, DC_CMD_INT_MASK);
 	}
 
@@ -2816,7 +2884,7 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
 	}
 
 	if (dc->cmu) {
-		tegra_dc_cmu_reset(dc);
+		tegra_dc_cmu_reset(dc, mode);
 		tegra_dc_cmu_update(dc, crtc->state);
 	}
 
@@ -3192,6 +3260,9 @@ static irqreturn_t tegra_dc_irq(int irq, void *data)
 		dc->stats.vblank_total++;
 		dc->stats.vblank++;
 	}
+
+	if (status & CMU_LUT_CONFLICT_INT)
+		tegra_dc_cmu_conflict(dc);
 
 	if (status & (WIN_A_UF_INT | WIN_B_UF_INT | WIN_C_UF_INT)) {
 		/*
