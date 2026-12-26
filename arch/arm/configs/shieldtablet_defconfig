@@ -365,6 +365,10 @@ CONFIG_UNICODE=y
 CONFIG_SECURITY_LANDLOCK=y
 CONFIG_LSM="landlock,lockdown,yama,integrity,bpf"
 
+# Multi-gen LRU
+CONFIG_LRU_GEN=y
+CONFIG_LRU_GEN_ENABLED=y
+
 # zRAM
 CONFIG_ZRAM=y
 CONFIG_ZSMALLOC=y
@@ -392,6 +396,8 @@ CONFIG_IIO=y
 CONFIG_SUSPEND=n
 # Fun fact : brcmfmac breaks if you try to ALSO disable hibernation.
 CONFIG_HIBERNATION=y
+# Let idle CPUs sleep: run the work that isn't tied to a CPU on any of them.
+CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y
 
 # LTO
 CONFIG_LTO_CLANG=y
