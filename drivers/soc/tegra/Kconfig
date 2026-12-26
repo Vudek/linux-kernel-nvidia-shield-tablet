@@ -53,6 +53,7 @@ config ARCH_TEGRA_114_SOC
 config ARCH_TEGRA_124_SOC
 	bool "Enable support for Tegra124 family"
 	default ARCH_TEGRA
+	select ARM_ERRATA_798181 if SMP
 	select HAVE_ARM_ARCH_TIMER
 	select PINCTRL_TEGRA124
 	select SOC_TEGRA_FLOWCTRL
