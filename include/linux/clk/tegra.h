@@ -198,11 +198,17 @@ tegra20_clk_prepare_emc_mc_same_freq(struct clk *emc_clk, bool same)
 #ifdef CONFIG_TEGRA124_CLK_EMC
 void tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
 				    tegra124_emc_complete_timing_change_cb *complete_cb);
+bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate);
 #else
 static inline void
 tegra124_clk_set_emc_callbacks(tegra124_emc_prepare_timing_change_cb *prep_cb,
 			       tegra124_emc_complete_timing_change_cb *complete_cb)
 {
+}
+
+static inline bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate)
+{
+	return false;
 }
 #endif
 
