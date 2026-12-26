@@ -1390,11 +1390,15 @@ tegra124_mc_of_icc_xlate_extended(const struct of_phandle_args *spec, void *data
 		if (node->id != idx)
 			continue;
 
+		/* Client IDs are sparse. Only client nodes carry a descriptor. */
+		client = node->data;
+		if (!client)
+			return ERR_PTR(-EINVAL);
+
 		ndata = kzalloc_obj(*ndata);
 		if (!ndata)
 			return ERR_PTR(-ENOMEM);
 
-		client = &mc->soc->clients[idx];
 		ndata->node = node;
 
 		switch (client->swgroup) {
