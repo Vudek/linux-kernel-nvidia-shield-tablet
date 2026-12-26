@@ -63,7 +63,7 @@ static const char emc_parent_clk_sources[] = {
 };
 
 struct emc_timing {
-	unsigned long rate, parent_rate;
+	unsigned long rate, parent_rate, parent_rate_actual;
 	u8 parent_index;
 	struct clk *parent;
 	u32 ram_code;
@@ -206,6 +206,45 @@ static struct tegra_emc *emc_ensure_emc_driver(struct tegra_clk_emc *tegra)
 	return tegra->emc;
 }
 
+static u8 emc_timing_divisor(const struct emc_timing *timing)
+{
+	return timing->parent_rate / (timing->rate / 2) - 2;
+}
+
+static struct emc_timing *emc_find_timing(struct tegra_clk_emc *tegra,
+					  unsigned long rate)
+{
+	u32 ram_code = tegra_read_ram_code();
+	int i;
+
+	for (i = 0; i < tegra->num_timings; i++)
+		if (tegra->timings[i].rate == rate &&
+		    tegra->timings[i].ram_code == ram_code)
+			return &tegra->timings[i];
+
+	return NULL;
+}
+
+/* Called with the memory driver's rate requests serialized. */
+bool tegra124_clk_emc_matches(struct clk *clk, unsigned long rate)
+{
+	struct tegra_clk_emc *tegra = container_of(__clk_get_hw(clk),
+						  struct tegra_clk_emc, hw);
+	struct emc_timing *timing = emc_find_timing(tegra, rate);
+	u32 val;
+
+	if (!timing)
+		return false;
+
+	val = readl(tegra->clk_regs + CLK_SOURCE_EMC);
+	if ((val >> CLK_SOURCE_EMC_EMC_2X_CLK_SRC_SHIFT) != timing->parent_index ||
+	    (val & CLK_SOURCE_EMC_EMC_2X_CLK_DIVISOR_MASK) != emc_timing_divisor(timing))
+		return false;
+
+	return clk_get_rate(timing->parent) == timing->parent_rate_actual;
+}
+EXPORT_SYMBOL_GPL(tegra124_clk_emc_matches);
+
 static int emc_set_timing(struct tegra_clk_emc *tegra,
 			  struct emc_timing *timing)
 {
@@ -222,11 +261,11 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
 		 timing->parent_rate, __clk_get_name(timing->parent));
 
 	if (emc_get_parent(&tegra->hw) == timing->parent_index &&
-	    clk_get_rate(timing->parent) != timing->parent_rate) {
+	    clk_get_rate(timing->parent) != timing->parent_rate_actual) {
 		WARN_ONCE(1, "parent %s rate mismatch %lu %lu\n",
 			  __clk_get_name(timing->parent),
 			  clk_get_rate(timing->parent),
-			  timing->parent_rate);
+			  timing->parent_rate_actual);
 		return -EINVAL;
 	}
 
@@ -246,13 +285,21 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
 		goto out;
 	}
 
-	div = timing->parent_rate / (timing->rate / 2) - 2;
+	/*
+	 * CLK_SET_RATE_GATE can leave a protected PLLM at its old rate
+	 * even when clk_set_rate() returned success. Keep the active
+	 * source and timings intact in that case.
+	 */
+	if (clk_get_rate(timing->parent) != timing->parent_rate_actual) {
+		err = -EIO;
+		goto unprepare;
+	}
+
+	div = emc_timing_divisor(timing);
 
 	err = tegra->prepare_timing_change(emc, timing->rate);
-	if (err) {
-		clk_disable_unprepare(timing->parent);
-		goto out;
-	}
+	if (err)
+		goto unprepare;
 
 	spin_lock_irqsave(tegra->lock, flags);
 
@@ -274,7 +321,10 @@ static int emc_set_timing(struct tegra_clk_emc *tegra,
 	clk_disable_unprepare(tegra->prev_parent);
 
 	tegra->prev_parent = timing->parent;
+	goto out;
 
+unprepare:
+	clk_disable_unprepare(timing->parent);
 out:
 	tegra->changing_timing = false;
 	return err;
@@ -322,9 +372,8 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
 			unsigned long parent_rate)
 {
 	struct tegra_clk_emc *tegra;
-	struct emc_timing *timing = NULL;
-	int i, err;
-	u32 ram_code = tegra_read_ram_code();
+	struct emc_timing *timing;
+	int err;
 
 	tegra = container_of(hw, struct tegra_clk_emc, hw);
 
@@ -339,14 +388,7 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (tegra->changing_timing)
 		return 0;
 
-	for (i = 0; i < tegra->num_timings; i++) {
-		if (tegra->timings[i].rate == rate &&
-		    tegra->timings[i].ram_code == ram_code) {
-			timing = tegra->timings + i;
-			break;
-		}
-	}
-
+	timing = emc_find_timing(tegra, rate);
 	if (!timing) {
 		pr_err("cannot switch to rate %ld without emc table\n", rate);
 		return -EINVAL;
@@ -354,7 +396,7 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
 
 	if (emc_parent_clk_sources[emc_get_parent(hw)] ==
 	    emc_parent_clk_sources[timing->parent_index] &&
-	    clk_get_rate(timing->parent) != timing->parent_rate) {
+	    clk_get_rate(timing->parent) != timing->parent_rate_actual) {
 		/*
 		 * Parent clock source not changed but parent rate has changed,
 		 * need to temporarily switch to another parent
@@ -362,7 +404,7 @@ static int emc_set_rate(struct clk_hw *hw, unsigned long rate,
 
 		struct emc_timing *backup_timing;
 
-		backup_timing = get_backup_timing(tegra, i);
+		backup_timing = get_backup_timing(tegra, timing - tegra->timings);
 		if (!backup_timing) {
 			pr_err("cannot find backup timing\n");
 			return -EINVAL;
@@ -423,6 +465,24 @@ static int load_one_timing_from_dt(struct tegra_clk_emc *tegra,
 	}
 
 	timing->parent_index = i;
+
+	/*
+	 * A 13 MHz reference yields 598 MHz for a nominal 600 MHz PLLC.
+	 * Resolve this once, before EMC starts using the parent. Rounding
+	 * an active rate-gated PLLM would just return its current rate.
+	 * The divider is always calculated from the nominal DT rate.
+	 */
+	timing->parent_rate_actual = timing->parent_rate;
+	if (emc_parent_clk_sources[i] == EMC_SRC_PLL_C) {
+		long rate = clk_round_rate(timing->parent, timing->parent_rate);
+
+		if (rate <= 0) {
+			clk_put(timing->parent);
+			return rate ?: -EINVAL;
+		}
+		timing->parent_rate_actual = rate;
+	}
+
 	return 0;
 }
 
