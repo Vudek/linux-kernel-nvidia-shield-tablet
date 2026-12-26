@@ -53,11 +53,16 @@ properties:
       - enum: [ ref, fuse ]
 
   resets:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: GPU reset
+      - description: Memory controller reset for the GPU
 
   reset-names:
+    minItems: 1
     items:
       - const: gpu
+      - const: mc
 
   power-domains:
     maxItems: 1
@@ -145,6 +150,18 @@ allOf:
             - const: read-3
             - const: read-3-hp
             - const: write-3
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: nvidia,gk20a
+    then:
+      properties:
+        resets:
+          maxItems: 1
+        reset-names:
+          maxItems: 1
 
 additionalProperties: false
 
@@ -165,7 +182,8 @@ examples:
         clocks = <&tegra_car TEGRA124_CLK_GPU>,
                  <&tegra_car TEGRA124_CLK_PLL_P_OUT5>;
         clock-names = "gpu", "pwr";
-        resets = <&tegra_car 184>;
-        reset-names = "gpu";
+        resets = <&tegra_car 184>,
+                 <&mc TEGRA124_MC_RESET_GPU>;
+        reset-names = "gpu", "mc";
         iommus = <&mc TEGRA_SWGROUP_GPU>;
     };

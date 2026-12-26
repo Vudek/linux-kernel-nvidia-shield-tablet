@@ -330,8 +330,9 @@
 			 <&tegra_car TEGRA124_CLK_PLL_P_OUT5>,
 			 <&tegra_car TEGRA124_CLK_FUSE>;
 		clock-names = "gpu", "pwr", "fuse";
-		resets = <&tegra_car 184>;
-		reset-names = "gpu";
+		resets = <&tegra_car 184>,
+			 <&mc TEGRA124_MC_RESET_GPU>;
+		reset-names = "gpu", "mc";
 
 		iommus = <&mc TEGRA_SWGROUP_GPU>;
 

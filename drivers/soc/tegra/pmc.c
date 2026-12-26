@@ -711,10 +711,22 @@ static int tegra_powergate_set(struct tegra_pmc *pmc, unsigned int id,
 	return err;
 }
 
+static int tegra_powergate_set_gpu_clamps(struct tegra_pmc *pmc, bool clamp)
+{
+	tegra_pmc_writel(pmc, clamp, GPU_RG_CNTRL);
+
+	/* The caller changes the reset or the supply right after this. */
+	if (tegra_powergate_state(pmc, TEGRA_POWERGATE_3D) == clamp)
+		return -EIO;
+
+	return 0;
+}
+
 static int __tegra_powergate_remove_clamping(struct tegra_pmc *pmc,
 					     unsigned int id)
 {
 	u32 mask;
+	int err = 0;
 
 	mutex_lock(&pmc->powergates_lock);
 
@@ -724,7 +736,7 @@ static int __tegra_powergate_remove_clamping(struct tegra_pmc *pmc,
 	 */
 	if (id == TEGRA_POWERGATE_3D) {
 		if (pmc->soc->has_gpu_clamps) {
-			tegra_pmc_writel(pmc, 0, GPU_RG_CNTRL);
+			err = tegra_powergate_set_gpu_clamps(pmc, false);
 			goto out;
 		}
 	}
@@ -745,7 +757,7 @@ static int __tegra_powergate_remove_clamping(struct tegra_pmc *pmc,
 out:
 	mutex_unlock(&pmc->powergates_lock);
 
-	return 0;
+	return err;
 }
 
 static int tegra_powergate_prepare_clocks(struct tegra_powergate *pg)
@@ -1108,6 +1120,32 @@ int tegra_pmc_powergate_remove_clamping(struct tegra_pmc *pmc, unsigned int id)
 	return __tegra_powergate_remove_clamping(pmc, id);
 }
 EXPORT_SYMBOL(tegra_pmc_powergate_remove_clamping);
+
+/**
+ * tegra_pmc_powergate_apply_clamping() - apply power clamps to partition
+ * @pmc: power management controller
+ * @id: partition ID
+ *
+ * Only the GPU has clamps that software applies. It has a supply of its own
+ * and must be clamped before that supply is removed.
+ */
+int tegra_pmc_powergate_apply_clamping(struct tegra_pmc *pmc, unsigned int id)
+{
+	int err;
+
+	if (!tegra_powergate_is_available(pmc, id))
+		return -EINVAL;
+
+	if (id != TEGRA_POWERGATE_3D || !pmc->soc->has_gpu_clamps)
+		return -EINVAL;
+
+	mutex_lock(&pmc->powergates_lock);
+	err = tegra_powergate_set_gpu_clamps(pmc, true);
+	mutex_unlock(&pmc->powergates_lock);
+
+	return err;
+}
+EXPORT_SYMBOL(tegra_pmc_powergate_apply_clamping);
 
 /**
  * tegra_pmc_powergate_sequence_power_up() - power up partition
@@ -4977,6 +5015,7 @@ enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void)
 {
 	return early_pmc->suspend_mode;
 }
+EXPORT_SYMBOL_GPL(tegra_pmc_get_suspend_mode);
 
 void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode)
 {
