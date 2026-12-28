@@ -86,12 +86,14 @@ struct tegra_dc_soc_info {
 /* Tegra124 colour management unit */
 struct tegra_dc_cmu {
 	spinlock_t lock; /* protects everything below and the registers */
-	bool pending; /* the vblank interrupt writes the rest */
+	bool pending; /* the V_PULSE2 interrupt writes the rest */
 	bool lut1_loaded;
 	bool csc_dirty;
 	u16 csc[9];
 	unsigned int block; /* the next one to write */
 	unsigned int limit_us; /* time for the writes in each vblank */
+	unsigned int stalled; /* frames since something was written */
+	u32 first, last; /* DBG_TIMING around the last writes, first is 0 if not limited */
 	u8 lut2[CMU_LUT2_SIZE][3];
 	u16 lut2_hw[CMU_LUT2_SIZE][3]; /* 0xffff if unknown */
 };
@@ -340,6 +342,7 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define H_PULSE0_ENABLE (1 <<  8)
 #define H_PULSE1_ENABLE (1 << 10)
 #define H_PULSE2_ENABLE (1 << 12)
+#define V_PULSE2_ENABLE (1 << 19)
 
 #define DC_DISP_DISP_SIGNAL_OPTIONS1		0x401
 
@@ -580,6 +583,7 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 
 #define DC_DISP_DISPLAY_DBG_TIMING		0x4f6
 #define DBG_TIMING_V_BLANK (1 << 15)
+#define DBG_TIMING_V_COUNT(x) ((x) & 0x7fff)
 
 #define DC_WIN_CORE_ACT_CONTROL 0x50e
 #define  VCOUNTER (0 << 0)

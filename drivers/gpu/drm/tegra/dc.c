@@ -2100,8 +2100,11 @@ static void tegra_dc_disable_vblank(struct drm_crtc *crtc)
 #define TEGRA_DC_CMU_BLOCK		8
 #define TEGRA_DC_CMU_BLOCKS		(CMU_LUT2_SIZE / TEGRA_DC_CMU_BLOCK)
 
-/* Keeps the vblank interrupt short on displays with a long blanking period */
+/* Keeps the interrupt short on displays with a long blanking period */
 #define TEGRA_DC_CMU_MAX_US		100
+
+/* Frames without a chance to write before the update stops waiting for one */
+#define TEGRA_DC_CMU_MAX_STALLED	10
 
 static u16 tegra_dc_lut_channel(const struct drm_color_lut *entry,
 				unsigned int channel)
@@ -2195,10 +2198,10 @@ static bool tegra_dc_cmu_write_block(struct tegra_dc *dc, unsigned int block)
 }
 
 /*
- * Write what changed, for up to @limit_us and only until blanking ends, or
- * everything if @limit_us is 0. At least one block is written each time. If this
- * stops early, every entry has either the old or the new colour, but never a
- * mix of channels. Returns true when everything is written.
+ * Write what changed, for up to @limit_us and only during blanking, or
+ * everything if @limit_us is 0. If this stops early, every entry has either the
+ * old or the new colour, but never a mix of channels. Returns true when
+ * everything is written.
  */
 static bool tegra_dc_cmu_write(struct tegra_dc *dc, unsigned int limit_us)
 {
@@ -2207,6 +2210,18 @@ static bool tegra_dc_cmu_write(struct tegra_dc *dc, unsigned int limit_us)
 	unsigned int i;
 
 	lockdep_assert_held(&cmu->lock);
+
+	if (limit_us) {
+		/* The interrupt can be so late that the next frame has started. */
+		cmu->first = tegra_dc_readl(dc, DC_DISP_DISPLAY_DBG_TIMING);
+		cmu->last = cmu->first;
+		if (!(cmu->first & DBG_TIMING_V_BLANK))
+			return false;
+	} else {
+		cmu->first = 0;
+	}
+
+	cmu->stalled = 0;
 
 	if (cmu->csc_dirty) {
 		/* KRR, KGR, KBR, KRG, ... are consecutive and in CTM order */
@@ -2220,19 +2235,68 @@ static bool tegra_dc_cmu_write(struct tegra_dc *dc, unsigned int limit_us)
 			continue;
 
 		/* The read also waits for the writes, so that the time is right. */
-		if (!(tegra_dc_readl(dc, DC_DISP_DISPLAY_DBG_TIMING) & DBG_TIMING_V_BLANK) ||
-		    ktime_after(ktime_get(), end))
+		cmu->last = tegra_dc_readl(dc, DC_DISP_DISPLAY_DBG_TIMING);
+		if (!(cmu->last & DBG_TIMING_V_BLANK) || ktime_after(ktime_get(), end))
 			break;
 	}
 
 	return cmu->block == TEGRA_DC_CMU_BLOCKS;
 }
 
+/* The interrupt is only enabled during an update, to not wake the CPU for it. */
+static void tegra_dc_cmu_set_pending(struct tegra_dc *dc, bool pending)
+{
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	u32 value;
+
+	lockdep_assert_held(&cmu->lock);
+
+	if (cmu->pending == pending)
+		return;
+
+	value = tegra_dc_readl(dc, DC_CMD_INT_ENABLE);
+	if (pending)
+		value |= V_PULSE2_INT;
+	else
+		value &= ~V_PULSE2_INT;
+	tegra_dc_writel(dc, value, DC_CMD_INT_ENABLE);
+
+	cmu->pending = pending;
+	cmu->stalled = 0;
+	/* keep it at the end, the last writes can still cause a conflict */
+	if (pending)
+		cmu->first = 0;
+}
+
 /*
  * The LUT and CSC RAMs are single-buffered, so only change them during vertical
- * blanking while the CMU is in use. The interrupt that starts it calls this. A
- * large change takes several frames, as the blanking period is too short for
- * all entries.
+ * blanking while the CMU is in use. VBLANK_INT is too late for this: it's
+ * triggered by the falling edge, when scanout starts again. So V_PULSE2 is set up
+ * to trigger this after the last active line. A large change takes several
+ * frames, as the blanking period is too short for all entries.
+ */
+static void tegra_dc_cmu_vpulse2(struct tegra_dc *dc)
+{
+	struct tegra_dc_cmu *cmu = dc->cmu;
+	bool done = false;
+
+	if (!cmu)
+		return;
+
+	spin_lock(&cmu->lock);
+	if (cmu->pending && tegra_dc_cmu_write(dc, cmu->limit_us)) {
+		tegra_dc_cmu_set_pending(dc, false);
+		done = true;
+	}
+	spin_unlock(&cmu->lock);
+
+	if (done)
+		drm_crtc_vblank_put(&dc->base);
+}
+
+/*
+ * Called for each frame. Finishes the update even if tegra_dc_cmu_vpulse2()
+ * never runs during blanking, as a glitch is better than wrong colours.
  */
 static void tegra_dc_cmu_vblank(struct tegra_dc *dc)
 {
@@ -2243,8 +2307,13 @@ static void tegra_dc_cmu_vblank(struct tegra_dc *dc)
 		return;
 
 	spin_lock(&cmu->lock);
-	if (cmu->pending && tegra_dc_cmu_write(dc, cmu->limit_us)) {
-		cmu->pending = false;
+	if (cmu->pending && ++cmu->stalled > TEGRA_DC_CMU_MAX_STALLED) {
+		dev_warn_ratelimited(dc->dev,
+				     "V_PULSE2 %s (line %u), writing the colour tables during scanout\n",
+				     cmu->first ? "is not in blanking" : "never came",
+				     DBG_TIMING_V_COUNT(cmu->first));
+		tegra_dc_cmu_write(dc, 0);
+		tegra_dc_cmu_set_pending(dc, false);
 		done = true;
 	}
 	spin_unlock(&cmu->lock);
@@ -2265,8 +2334,16 @@ static void tegra_dc_cmu_conflict(struct tegra_dc *dc)
 		return;
 
 	spin_lock(&cmu->lock);
+	/* the limit didn't apply to that write */
+	if (!cmu->first) {
+		spin_unlock(&cmu->lock);
+		return;
+	}
 	cmu->limit_us = max(cmu->limit_us / 2, 1);
-	dev_warn_ratelimited(dc->dev, "colour table written during scanout, limit is now %u us\n",
+	dev_warn_ratelimited(dc->dev,
+			     "colour table written while in use (lines %u to %u%s), limit is now %u us\n",
+			     DBG_TIMING_V_COUNT(cmu->first), DBG_TIMING_V_COUNT(cmu->last),
+			     cmu->last & DBG_TIMING_V_BLANK ? "" : ", after blanking",
 			     cmu->limit_us);
 	spin_unlock(&cmu->lock);
 }
@@ -2287,7 +2364,7 @@ static void tegra_dc_cmu_finish(struct tegra_dc *dc, bool write)
 		tegra_dc_cmu_write(dc, 0);
 	}
 	pending = cmu->pending;
-	cmu->pending = false;
+	tegra_dc_cmu_set_pending(dc, false);
 	spin_unlock_irqrestore(&cmu->lock, flags);
 
 	if (pending)
@@ -2352,7 +2429,7 @@ static void tegra_dc_cmu_update(struct tegra_dc *dc, struct drm_crtc_state *stat
 				tegra_dc_cmu_finish(dc, true);
 			} else {
 				spin_lock_irqsave(&cmu->lock, flags);
-				cmu->pending = true;
+				tegra_dc_cmu_set_pending(dc, true);
 				spin_unlock_irqrestore(&cmu->lock, flags);
 			}
 		}
@@ -2371,8 +2448,19 @@ static void tegra_dc_cmu_reset(struct tegra_dc *dc, const struct drm_display_mod
 {
 	unsigned int blank_us = (mode->vtotal - mode->vdisplay) * mode->htotal *
 				1000 / mode->clock;
+	/* the first line after the active ones, tegra_dc_set_timings() has REF_TO_SYNC */
+	unsigned int line = 1 + mode->vtotal - mode->vsync_start + mode->vdisplay;
 	struct tegra_dc_cmu *cmu = dc->cmu;
 	unsigned long flags;
+	u32 value;
+
+	tegra_dc_writel(dc, PULSE_LAST_END_A, DC_DISP_V_PULSE2_CONTROL);
+	tegra_dc_writel(dc, PULSE_START(line) | PULSE_END(line + 1),
+			DC_DISP_V_PULSE2_POSITION_A);
+
+	value = tegra_dc_readl(dc, DC_DISP_DISP_SIGNAL_OPTIONS0);
+	value |= V_PULSE2_ENABLE;
+	tegra_dc_writel(dc, value, DC_DISP_DISP_SIGNAL_OPTIONS0);
 
 	spin_lock_irqsave(&cmu->lock, flags);
 	cmu->lut1_loaded = false;
@@ -2833,8 +2921,8 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
 
 		value = WIN_A_UF_INT | WIN_B_UF_INT | WIN_C_UF_INT |
 			WIN_A_OF_INT | WIN_B_OF_INT | WIN_C_OF_INT;
-		if (dc->cmu)
-			value |= CMU_LUT_CONFLICT_INT;
+		if (dc->cmu) /* V_PULSE2_INT is enabled when needed */
+			value |= CMU_LUT_CONFLICT_INT | V_PULSE2_INT;
 		tegra_dc_writel(dc, value, DC_CMD_INT_MASK);
 	}
 
@@ -3250,6 +3338,9 @@ static irqreturn_t tegra_dc_irq(int irq, void *data)
 		dc->stats.frames_total++;
 		dc->stats.frames++;
 	}
+
+	if (status & V_PULSE2_INT)
+		tegra_dc_cmu_vpulse2(dc);
 
 	if (status & VBLANK_INT) {
 		/*
