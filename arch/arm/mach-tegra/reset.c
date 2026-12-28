@@ -9,6 +9,8 @@
 #include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/of.h>
+#include <linux/psci.h>
 
 #include <linux/firmware/trusted_foundations.h>
 
@@ -25,6 +27,9 @@
 
 #define TEGRA_IRAM_RESET_BASE (TEGRA_IRAM_BASE + \
 				TEGRA_IRAM_RESET_HANDLER_OFFSET)
+
+/* SMC of NVIDIA's TLK that takes the entry points of the LP1 and LP0 code */
+#define TLK_REGISTER_SUSPEND_VECTORS	0x82000013
 
 static bool is_enabled;
 
@@ -80,6 +85,25 @@ static void __init tegra_cpu_reset_handler_enable(void)
 	}
 }
 
+/*
+ * CPU_SUSPEND of the TLK firmware returns at once, without powering the core
+ * down, until the kernel has registered these entry points. TLK only jumps to
+ * them for LP1 and LP0, which are not used on this board, so the reset handler
+ * stands in for both.
+ */
+static void __init tegra_tlk_register_suspend_vectors(void)
+{
+	const u32 reset_address = TEGRA_IRAM_RESET_BASE +
+						tegra_cpu_reset_handler_offset;
+	struct arm_smccc_res res;
+
+	if (!psci_ops.cpu_suspend || !of_machine_is_compatible("nvidia,shieldtablet"))
+		return;
+
+	arm_smccc_smc(TLK_REGISTER_SUSPEND_VECTORS, reset_address, reset_address,
+		      0, 0, 0, 0, 0, &res);
+}
+
 void __init tegra_cpu_reset_handler_init(void)
 {
 	__tegra_cpu_reset_handler_data[TEGRA_RESET_TF_PRESENT] =
@@ -100,4 +124,5 @@ void __init tegra_cpu_reset_handler_init(void)
 #endif
 
 	tegra_cpu_reset_handler_enable();
+	tegra_tlk_register_suspend_vectors();
 }
