@@ -77,6 +77,25 @@ struct tegra_dc_soc_info {
 	bool has_win_c_without_vert_filter;
 	bool plane_tiled_memory_bandwidth_x2;
 	bool has_pll_d2_out0;
+	bool has_cmu;
+};
+
+#define CMU_LUT1_SIZE		256
+#define CMU_LUT2_SIZE		960
+
+/* Tegra124 colour management unit */
+struct tegra_dc_cmu {
+	spinlock_t lock; /* protects everything below and the registers */
+	bool pending; /* the V_PULSE2 interrupt writes the rest */
+	bool lut1_loaded;
+	bool csc_dirty;
+	u16 csc[9];
+	unsigned int block; /* the next one to write */
+	unsigned int limit_us; /* time for the writes in each vblank */
+	unsigned int stalled; /* frames since something was written */
+	u32 first, last; /* DBG_TIMING around the last writes, first is 0 if not limited */
+	u8 lut2[CMU_LUT2_SIZE][3];
+	u16 lut2_hw[CMU_LUT2_SIZE][3]; /* 0xffff if unknown */
 };
 
 struct tegra_dc {
@@ -107,6 +126,8 @@ struct tegra_dc {
 
 	u64 *cmu_output_lut;
 	dma_addr_t cmu_output_lut_phys;
+
+	struct tegra_dc_cmu *cmu;
 };
 
 static inline struct tegra_dc *
@@ -233,6 +254,7 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define WIN_A_OF_INT             (1 << 14)
 #define WIN_B_OF_INT             (1 << 15)
 #define WIN_C_OF_INT             (1 << 16)
+#define CMU_LUT_CONFLICT_INT     (1 << 22)
 #define HEAD_UF_INT              (1 << 23)
 #define SD3_BUCKET_WALK_DONE_INT (1 << 24)
 #define DSC_OBUF_UF_INT          (1 << 26)
@@ -302,6 +324,18 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define DC_COM_GPIO_CTRL			0x327
 #define DC_COM_GPIO_DEBOUNCE_COUNTER		0x328
 #define DC_COM_CRC_CHECKSUM_LATCHED		0x329
+/* Tegra124 colour management unit (CMU): LUT1 -> CSC -> LUT2, TRM 21.3.12 */
+#define DC_COM_CMU_CSC_KRR			0x32a
+#define DC_COM_CMU_LUT_MASK			0x333
+#define  CMU_LUT2_WR_MASK(x)	(((x) & 0x3) << 8)
+#define  CMU_LUT1_WR_MASK(x)	(((x) & 0x3) << 0)
+#define  CMU_LUT_WR_ALL		0
+#define DC_COM_CMU_LUT1				0x336
+#define  CMU_LUT1_ADDR(x)	(((x) & 0xff) << 0)
+#define  CMU_LUT1_DATA(x)	(((x) & 0xfff) << 16)
+#define DC_COM_CMU_LUT2				0x337
+#define  CMU_LUT2_ADDR(x)	(((x) & 0x3ff) << 0)
+#define  CMU_LUT2_DATA(x)	(((x) & 0xff) << 16)
 
 #define DC_COM_RG_UNDERFLOW			0x365
 #define  UNDERFLOW_MODE_RED      (1 << 8)
@@ -311,6 +345,7 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define H_PULSE0_ENABLE (1 <<  8)
 #define H_PULSE1_ENABLE (1 << 10)
 #define H_PULSE2_ENABLE (1 << 12)
+#define V_PULSE2_ENABLE (1 << 19)
 
 #define DC_DISP_DISP_SIGNAL_OPTIONS1		0x401
 
@@ -548,6 +583,10 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 #define CURSOR_SRC_BLEND_K1_TIMES_SRC		(1 << 8)
 #define CURSOR_SRC_BLEND_MASK			(3 << 8)
 #define CURSOR_ALPHA				0xff
+
+#define DC_DISP_DISPLAY_DBG_TIMING		0x4f6
+#define DBG_TIMING_V_BLANK (1 << 15)
+#define DBG_TIMING_V_COUNT(x) ((x) & 0x7fff)
 
 #define DC_WIN_CORE_ACT_CONTROL 0x50e
 #define  VCOUNTER (0 << 0)
