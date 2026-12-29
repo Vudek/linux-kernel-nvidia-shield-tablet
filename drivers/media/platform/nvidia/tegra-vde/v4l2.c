@@ -214,6 +214,15 @@ static int tegra_buf_init(struct vb2_buffer *vb)
 	}
 
 	if (V4L2_TYPE_IS_CAPTURE(vq->type) && vde->soc->supports_block_linear) {
+		/*
+		 * The hardware never accesses the linear buffer. Only the CPU
+		 * writes it, and tegra_t124_complete() cleans it afterwards,
+		 * so videobuf2 doesn't need to sync it when it's queued and
+		 * when it's done.
+		 */
+		vb->skip_cache_sync_on_prepare = 1;
+		vb->skip_cache_sync_on_finish = 1;
+
 		for (i = 0; i < ARRAY_SIZE(tb->tiled); i++) {
 			size_t size = i ? chroma_size : luma_size;
 
