@@ -196,6 +196,16 @@ config CM32181
 	  To compile this driver as a module, choose M here:
 	  the module will be called cm32181.
 
+config CM3217
+	tristate "Capella CM3217 ambient light sensor"
+	depends on I2C
+	help
+	  Say Y here if you have a Capella CM3217 ambient light sensor, for
+	  example in the NVIDIA SHIELD Tablet.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called cm3217.
+
 config CM3232
 	depends on I2C
 	tristate "CM3232 ambient light sensor"
