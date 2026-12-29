@@ -24,7 +24,9 @@
 #include <linux/iio/driver.h>
 
 #define MOD_NAME "palmas-gpadc"
-#define PALMAS_ADC_CONVERSION_TIMEOUT	(msecs_to_jiffies(5000))
+/* A conversion takes about a millisecond, but its interrupt can get lost. */
+#define PALMAS_ADC_CONVERSION_TIMEOUT	(msecs_to_jiffies(100))
+#define PALMAS_ADC_CONVERSION_TRIES	3
 #define PALMAS_TO_BE_CALCULATED 0
 #define PALMAS_GPADC_TRIMINVALID	-1
 
@@ -411,7 +413,11 @@ static int palmas_gpadc_start_conversion(struct palmas_gpadc *adc, int adc_chan)
 		ret = wait_for_completion_timeout(&adc->conv_completion,
 					PALMAS_ADC_CONVERSION_TIMEOUT);
 		if (ret == 0) {
-			dev_err(adc->dev, "conversion not completed\n");
+			ret = palmas_read(adc->palmas, PALMAS_GPADC_BASE,
+					  PALMAS_GPADC_STATUS, &val);
+			dev_warn(adc->dev,
+				 "conversion not completed (status %#x)\n",
+				 ret < 0 ? ret : val);
 			return -ETIMEDOUT;
 		}
 
@@ -426,6 +432,24 @@ static int palmas_gpadc_start_conversion(struct palmas_gpadc *adc, int adc_chan)
 	ret = val & 0xFFF;
 
 	return ret;
+}
+
+static int palmas_gpadc_convert(struct palmas_gpadc *adc, int adc_chan)
+{
+	int tries = PALMAS_ADC_CONVERSION_TRIES;
+	int ret;
+
+	for (;;) {
+		ret = palmas_gpadc_read_prepare(adc, adc_chan);
+		if (ret < 0)
+			return ret;
+
+		ret = palmas_gpadc_start_conversion(adc, adc_chan);
+		if (ret != -ETIMEDOUT || !--tries)
+			return ret;
+
+		palmas_gpadc_read_done(adc, adc_chan);
+	}
 }
 
 static int palmas_gpadc_get_calibrated_code(struct palmas_gpadc *adc,
@@ -553,11 +577,7 @@ static int palmas_gpadc_read_raw(struct iio_dev *indio_dev,
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
 	case IIO_CHAN_INFO_PROCESSED:
-		ret = palmas_gpadc_read_prepare(adc, adc_chan);
-		if (ret < 0)
-			goto out;
-
-		ret = palmas_gpadc_start_conversion(adc, adc_chan);
+		ret = palmas_gpadc_convert(adc, adc_chan);
 		if (ret < 0) {
 			dev_err(adc->dev,
 			"ADC start conversion failed\n");
