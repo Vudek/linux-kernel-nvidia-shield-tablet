@@ -238,11 +238,14 @@
 		status = "okay";
 		clock-frequency = <400000>;
 
-		// Couldn't get that to work with cm3232 or cm32181
 		light@10 {
-			compatible = "capella,cm3217";
+			compatible = "capella,cm3217"; // CONFIG_CM3217
 			reg = <0x10>;
 			vdd-supply = <&palmas_smps9_reg>;
+
+			// 7.675 lux per step at 400 ms behind the glass, like
+			// downstream, instead of 0.15 lux
+			capella,cover-comp-gain = <51>;
 		};
 
 		imu@69 {
