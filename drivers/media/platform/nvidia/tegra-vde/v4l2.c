@@ -174,6 +174,33 @@ static void __tegra_buf_cleanup(struct vb2_buffer *vb, unsigned int i)
 	}
 }
 
+/* Does the driver sync the coded data instead of videobuf2? */
+static bool tegra_buf_sync_coded_data(struct vb2_buffer *vb)
+{
+	struct vb2_queue *vq = vb->vb2_queue;
+	struct tegra_ctx *ctx = vb2_get_drv_priv(vq);
+
+	return V4L2_TYPE_IS_OUTPUT(vq->type) &&
+	       vq->memory == VB2_MEMORY_MMAP && ctx->vde->domain;
+}
+
+static void tegra_sync_sgt_start_for_device(struct device *dev,
+					    struct sg_table *sgt, size_t size)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		size_t len = min_t(size_t, size, sg_dma_len(sg));
+
+		dma_sync_single_for_device(dev, sg_dma_address(sg), len,
+					   DMA_TO_DEVICE);
+		size -= len;
+		if (!size)
+			break;
+	}
+}
+
 static int tegra_buf_init(struct vb2_buffer *vb)
 {
 	struct vb2_queue *vq = vb->vb2_queue;
@@ -234,6 +261,11 @@ static int tegra_buf_init(struct vb2_buffer *vb)
 			}
 		}
 	}
+
+	/* tegra_buf_prepare() syncs only the part that the hardware reads */
+	if (tegra_buf_sync_coded_data(vb))
+		vb->skip_cache_sync_on_prepare = 1;
+
 	if (V4L2_TYPE_IS_OUTPUT(vq->type))
 		dma_dir = DMA_TO_DEVICE;
 	else
@@ -331,6 +363,15 @@ static int tegra_buf_prepare(struct vb2_buffer *vb)
 			if (vb_data)
 				memset(vb_data + offset + size, 0,
 				       hw_size - offset - size);
+
+			/*
+			 * The buffer has at least 2 MB, but a frame is
+			 * usually a lot smaller.
+			 */
+			if (tegra_buf_sync_coded_data(vb))
+				tegra_sync_sgt_start_for_device(ctx->vde->dev,
+								vb2_dma_sg_plane_desc(vb, i),
+								hw_size);
 		}
 
 		if (V4L2_TYPE_IS_CAPTURE(vq->type) && ctx->vde->soc->supports_block_linear &&
