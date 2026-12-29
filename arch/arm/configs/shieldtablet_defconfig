@@ -562,7 +562,7 @@ CONFIG_DEVFREQ_GOV_POWERSAVE=y
 # --------- Size reduction ---------
 
 # - Compiler -
-CONFIG_KERNEL_XZ=y
+CONFIG_KERNEL_GZIP=y
 CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y
 
 # - General -
