@@ -74,10 +74,17 @@
 		 * Used by the downstream kernel for ramoops/pstore
 		 * ("ramoops: attached 0x200000@0xfd800000") and probably by the
 		 * bootloader for crash data ("found existing invalid buffer").
-		 * Kept away from the allocator.
+		 * Kept away from the allocator, and used the same way here: it
+		 * survives a reboot, so the log of a crash can be read from
+		 * /sys/fs/pstore afterwards. The ECC repairs a few flipped
+		 * bits.
 		 */
 		ramoops@fd800000 {
+			compatible = "ramoops";
 			reg = <0x0 0xfd800000 0x0 0x00200000>;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+			ecc-size = <16>;
 			no-map;
 		};
 
