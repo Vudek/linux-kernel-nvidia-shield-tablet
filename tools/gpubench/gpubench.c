@@ -325,8 +325,8 @@ static void share(EGLDisplay d, EGLContext c)
 	int fd = -1;
 
 	img = create ? create(d, c, EGL_GL_TEXTURE_2D_KHR, (EGLClientBuffer)(uintptr_t)tex[2], 0) : 0;
-	if (!img || !export)
-		printf("share a texture: not supported\n");
+	if (!img || !export || !strstr(eglQueryString(d, EGL_EXTENSIONS), "EGL_MESA_image_dma_buf_export"))
+		printf("share a texture: this Mesa doesn't support it\n");
 	else
 		printf("share a texture: %s\n", export(d, img, &fd, &stride, &offset) && fd >= 0 ? "ok" : "FAILS");
 }
