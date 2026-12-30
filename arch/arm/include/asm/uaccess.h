@@ -45,6 +45,19 @@ static __always_inline void uaccess_restore(unsigned int flags)
 	set_domain(flags);
 }
 
+static __always_inline void __uaccess_begin(void)
+{
+	set_domain(DACR_UACCESS_ENABLE);
+}
+
+static __always_inline unsigned int __uaccess_end(void)
+{
+	unsigned int old_domain = get_domain();
+
+	set_domain(DACR_UACCESS_DISABLE);
+	return old_domain;
+}
+
 #elif defined(CONFIG_CPU_TTBR0_PAN)
 
 static __always_inline unsigned int uaccess_save_and_enable(void)
@@ -67,6 +80,22 @@ static inline void uaccess_restore(unsigned int flags)
 	isb();
 }
 
+static inline void __uaccess_begin(void)
+{
+	uaccess_save_and_enable();
+}
+
+static inline unsigned int __uaccess_end(void)
+{
+	unsigned int old_ttbcr = cpu_get_ttbcr();
+
+	/* See the uaccess_disable macro */
+	cpu_set_ttbcr(old_ttbcr | TTBCR_A1 | TTBCR_EPD0 | TTBCR_T0SZ_MASK);
+	isb();
+
+	return old_ttbcr;
+}
+
 #else
 
 static inline unsigned int uaccess_save_and_enable(void)
@@ -76,6 +105,15 @@ static inline unsigned int uaccess_save_and_enable(void)
 
 static inline void uaccess_restore(unsigned int flags)
 {
+}
+
+static inline void __uaccess_begin(void)
+{
+}
+
+static inline unsigned int __uaccess_end(void)
+{
+	return 0;
 }
 
 #endif
@@ -624,6 +662,185 @@ static inline unsigned long __must_check clear_user(void __user *to, unsigned lo
 		n = __clear_user(to, n);
 	return n;
 }
+
+#ifdef CONFIG_MMU
+/*
+ * Several accesses in a row, with user access enabled only once for all of
+ * them. Enabling and disabling it needs an ISB each, which takes much longer
+ * than the access itself.
+ */
+static __always_inline __must_check bool
+user_access_begin(const void __user *ptr, size_t len)
+{
+	if (unlikely(!access_ok(ptr, len)))
+		return false;
+	__uaccess_begin();
+	return true;
+}
+#define user_access_begin(ptr, len)	user_access_begin(ptr, len)
+#define user_access_end()		((void)__uaccess_end())
+
+static __always_inline unsigned long user_access_save(void)
+{
+	return __uaccess_end();
+}
+
+static __always_inline void user_access_restore(unsigned long flags)
+{
+	uaccess_restore(flags);
+}
+
+/*
+ * The caller has checked the address, but the CPU can speculate past that
+ * check. So make the pointer NULL if it isn't a user address, like
+ * uaccess_mask_range_ptr() does.
+ */
+static __always_inline unsigned long
+__unsafe_mask_ptr(const volatile void __user *ptr, unsigned long size)
+{
+	unsigned long addr = (__force unsigned long)ptr;
+
+#ifdef CONFIG_CPU_SPECTRE
+	asm volatile(
+	"	.syntax unified\n"
+	"	cmp	%0, %1\n"
+	"	movhi	%0, #0\n"
+	: "+r" (addr)
+	: "r" (TASK_SIZE - size)
+	: "cc");
+	csdb();
+#endif
+	return addr;
+}
+
+#ifdef CONFIG_CC_HAS_ASM_GOTO_OUTPUT
+#define __unsafe_get_asm(x, addr, instr, label)				\
+	asm_goto_output(						\
+	"1:	" instr " %0, [%1]\n"					\
+	"	.pushsection __ex_table,\"a\"\n"			\
+	"	.align	3\n"						\
+	"	.long	1b, %l2\n"				\
+	"	.popsection"						\
+	: "=r" (x)							\
+	: "r" (addr)							\
+	: : label)
+#else
+#define __unsafe_get_asm(x, addr, instr, label)				\
+do {									\
+	int __gu_err = 0;						\
+	__get_user_asm(x, addr, __gu_err, instr);			\
+	if (unlikely(__gu_err))						\
+		goto label;						\
+} while (0)
+#endif
+
+#define __unsafe_put_asm(x, addr, instr, label)				\
+	asm goto(							\
+	"1:	" instr " %0, [%1]\n"					\
+	"	.pushsection __ex_table,\"a\"\n"			\
+	"	.align	3\n"						\
+	"	.long	1b, %l2\n"				\
+	"	.popsection"						\
+	: : "r" (x), "r" (addr)						\
+	: : label)
+
+#if __LINUX_ARM_ARCH__ >= 6
+#define __unsafe_get_half(x, addr, label)				\
+	__unsafe_get_asm(x, addr, "ldrh" TUSER(), label)
+#define __unsafe_put_half(x, addr, label)				\
+	__unsafe_put_asm(x, addr, "strh" TUSER(), label)
+#else
+#define __unsafe_get_half(x, addr, label)				\
+do {									\
+	int __gu_err = 0;						\
+	__get_user_asm_half(x, addr, __gu_err, TUSER());		\
+	if (unlikely(__gu_err))						\
+		goto label;						\
+} while (0)
+#define __unsafe_put_half(x, addr, label)				\
+do {									\
+	int __pu_err = 0;						\
+	__put_user_asm_half(x, addr, __pu_err, TUSER());		\
+	if (unlikely(__pu_err))						\
+		goto label;						\
+} while (0)
+#endif
+
+#define arch_unsafe_get_user(x, ptr, label)				\
+do {									\
+	const __typeof__(*(ptr)) __user *__gu_ptr = (ptr);		\
+	unsigned long __gu_addr;					\
+	unsigned long __gu_lo, __gu_hi = 0;				\
+	__inttype(*(ptr)) __gu_val;					\
+									\
+	__gu_addr = __unsafe_mask_ptr(__gu_ptr, sizeof(*(ptr)));	\
+	switch (sizeof(*(ptr))) {					\
+	case 1:								\
+		__unsafe_get_asm(__gu_lo, __gu_addr, "ldrb" TUSER(), label); \
+		break;							\
+	case 2:								\
+		__unsafe_get_half(__gu_lo, __gu_addr, label);		\
+		break;							\
+	case 4:								\
+		__unsafe_get_asm(__gu_lo, __gu_addr, "ldr" TUSER(), label); \
+		break;							\
+	case 8:								\
+		__unsafe_get_asm(__gu_lo, __gu_addr + __WORD0_OFFS,	\
+				 "ldr" TUSER(), label);			\
+		__unsafe_get_asm(__gu_hi, __gu_addr + __WORD1_OFFS,	\
+				 "ldr" TUSER(), label);			\
+		break;							\
+	default:							\
+		__gu_lo = __get_user_bad();				\
+	}								\
+	__gu_val = (__inttype(*(ptr)))((u64)__gu_hi << 32 | __gu_lo);	\
+	(x) = (__force __typeof__(*(ptr)))__gu_val;			\
+} while (0)
+
+#define arch_unsafe_put_user(x, ptr, label)				\
+do {									\
+	__typeof__(*(ptr)) __user *__pu_ptr = (ptr);			\
+	__typeof__(*(ptr)) __pu_x = (x);				\
+	__inttype(*(ptr)) __pu_val = (__force __inttype(*(ptr)))__pu_x;	\
+	unsigned long __pu_lo = (unsigned long)__pu_val;		\
+	unsigned long __pu_hi = (unsigned long)((u64)__pu_val >> 32);	\
+	unsigned long __pu_addr;					\
+									\
+	__pu_addr = __unsafe_mask_ptr(__pu_ptr, sizeof(*(ptr)));	\
+	switch (sizeof(*(ptr))) {					\
+	case 1:								\
+		__unsafe_put_asm(__pu_lo, __pu_addr, "strb" TUSER(), label); \
+		break;							\
+	case 2:								\
+		__unsafe_put_half(__pu_lo, __pu_addr, label);		\
+		break;							\
+	case 4:								\
+		__unsafe_put_asm(__pu_lo, __pu_addr, "str" TUSER(), label); \
+		break;							\
+	case 8:								\
+		__unsafe_put_asm(__pu_lo, __pu_addr + __WORD0_OFFS,	\
+				 "str" TUSER(), label);			\
+		__unsafe_put_asm(__pu_hi, __pu_addr + __WORD1_OFFS,	\
+				 "str" TUSER(), label);			\
+		break;							\
+	default:							\
+		__put_user_bad();					\
+	}								\
+} while (0)
+
+/* Not arm_copy_to_user(): with CONFIG_UACCESS_WITH_MEMCPY it can sleep. */
+#define unsafe_copy_to_user(to, from, n, label)				\
+do {									\
+	if (__copy_to_user_std(to, from, n))				\
+		goto label;						\
+} while (0)
+
+#define unsafe_copy_from_user(to, from, n, label)			\
+do {									\
+	if (arm_copy_from_user(to, from, n))				\
+		goto label;						\
+} while (0)
+#endif /* CONFIG_MMU */
 
 /* These are from lib/ code, and use __get_user() and friends */
 extern long strncpy_from_user(char *dest, const char __user *src, long count);
