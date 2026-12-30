@@ -216,8 +216,8 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
  * so that the GPU's L2 doesn't keep it and every texture fetch goes to DRAM.
  * The CPU and the display read memory directly, so the L2 may only hold data
  * of buffers that nobody but the GPU sees. Tiled buffers start out like that,
- * and nouveau_bo_l2_off() makes them volatile before they are exported or
- * mapped by the CPU.
+ * and nouveau_bo_l2_off() makes them volatile before another device or the CPU
+ * maps them.
  */
 int nouveau_tegra_l2cache = 1;
 MODULE_PARM_DESC(tegra_l2cache, "Let the GPU's L2 cache GPU-private buffers on Tegra (default: 1, for new buffers)");
@@ -266,7 +266,7 @@ nouveau_bo_comp_allowed(struct nouveau_cli *cli)
  * The contents of a compressed BO can only be read with its tags. On Tegra
  * these are lost when it's unmapped from the GPU, and nothing else can use them.
  */
-static bool
+bool
 nouveau_bo_needs_tags(struct nouveau_bo *nvbo)
 {
 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
@@ -742,15 +742,59 @@ int nouveau_bo_unpin(struct nouveau_bo *nvbo)
 
 /*
  * Keep the BO out of the GPU's L2 from now on, because others will access it.
- * Call it without the reservation.
+ * Call it with the reservation held.
  */
+int
+nouveau_bo_l2_off_locked(struct nouveau_bo *nvbo)
+{
+	struct ttm_buffer_object *bo = &nvbo->bo;
+	struct nouveau_vma *vma;
+	struct nouveau_mem *mem;
+	long lret;
+
+	dma_resv_assert_held(bo->base.resv);
+
+	if (nouveau_bo_needs_tags(nvbo))
+		return -EOPNOTSUPP;
+
+	if (!nvbo->l2_ok)
+		return 0;
+
+	lret = dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_BOOKKEEP,
+				     false, MAX_SCHEDULE_TIMEOUT);
+	if (lret < 0)
+		return lret;
+
+	if (!bo->resource || bo->resource->mem_type != TTM_PL_TT)
+		goto out;
+
+	mem = nouveau_mem(bo->resource);
+	mem->l2_ok = false;
+	if (!mem->l2_cached)
+		goto out;
+
+	list_for_each_entry(vma, &nvbo->vma_list, head) {
+		if (vma->mem == mem)
+			nouveau_vma_unmap(vma);
+	}
+	nouveau_mem_l2_flush(mem);
+	mem->l2_cached = false;
+	list_for_each_entry(vma, &nvbo->vma_list, head) {
+		if (!vma->mem && vma->addr != ~0ULL && mem->mem.page == nvbo->page)
+			WARN_ON(nouveau_vma_map(vma, mem));
+	}
+out:
+	/* Last, as others don't wait for the reservation once it's cleared */
+	WRITE_ONCE(nvbo->l2_ok, false);
+	return 0;
+}
+
+/* Same, but call it without the reservation */
 int
 nouveau_bo_l2_off(struct nouveau_bo *nvbo)
 {
 	struct ttm_buffer_object *bo = &nvbo->bo;
 	struct dma_resv *resv = bo->base.resv;
-	struct nouveau_vma *vma;
-	struct nouveau_mem *mem;
 	long lret;
 	int ret;
 
@@ -780,30 +824,9 @@ nouveau_bo_l2_off(struct nouveau_bo *nvbo)
 		ttm_bo_unreserve(bo);
 	}
 
-	if (!nvbo->l2_ok || !bo->resource ||
-	    bo->resource->mem_type != TTM_PL_TT)
-		goto out;
-
-	mem = nouveau_mem(bo->resource);
-	mem->l2_ok = false;
-	if (!mem->l2_cached)
-		goto out;
-
-	list_for_each_entry(vma, &nvbo->vma_list, head) {
-		if (vma->mem == mem)
-			nouveau_vma_unmap(vma);
-	}
-	nouveau_mem_l2_flush(mem);
-	mem->l2_cached = false;
-	list_for_each_entry(vma, &nvbo->vma_list, head) {
-		if (!vma->mem && vma->addr != ~0ULL && mem->mem.page == nvbo->page)
-			WARN_ON(nouveau_vma_map(vma, mem));
-	}
-out:
-	/* Last, as others don't wait for the reservation once it's cleared */
-	WRITE_ONCE(nvbo->l2_ok, false);
+	ret = nouveau_bo_l2_off_locked(nvbo);
 	ttm_bo_unreserve(bo);
-	return 0;
+	return ret;
 }
 
 int

@@ -446,17 +446,17 @@ exit:
 }
 
 /*
- * On Tegra only importers of the dma-buf vmap it, and nouveau_bo_l2_off() was
- * done when it was exported.
+ * On Tegra only importers of the dma-buf vmap it. They read the memory directly,
+ * so the GPU's L2 may not cache it any more.
  */
 static int
 nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
 {
-	int ret = drm_gem_ttm_vmap(gem, map);
+	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
+	int ret;
 
+	ret = nouveau_bo_l2_off_locked(nvbo) ?: drm_gem_ttm_vmap(gem, map);
 	if (!ret) {
-		struct nouveau_bo *nvbo = nouveau_gem_object(gem);
-
 		nvbo->cpu_kmapped = true;
 		nvbo->vmap_count++;
 	}
@@ -516,7 +516,7 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
  * Tegra has no VRAM. Buffers that userspace requests there are in system memory,
  * and because userspace fills them with GPU copies instead of writing to them
  * through a mapping, the GPU's L2 may cache them. nouveau_bo_l2_off() still makes
- * them volatile if they are mapped or exported.
+ * them volatile if they are mapped or another device imports them.
  */
 static bool
 nouveau_gem_vram_is_gart(struct nouveau_drm *drm)
