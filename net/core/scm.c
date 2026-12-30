@@ -402,20 +402,19 @@ void scm_detach_fds(struct msghdr *msg, struct scm_cookie *scm, bool notrunc)
 	if (i > 0) {
 		int cmlen = CMSG_LEN(i * sizeof(int));
 
-		err = put_user(SOL_SOCKET, &cm->cmsg_level);
-		if (!err)
-			err = put_user(SCM_RIGHTS, &cm->cmsg_type);
-		if (!err)
-			err = put_user(cmlen, &cm->cmsg_len);
-		if (!err) {
-			cmlen = CMSG_SPACE(i * sizeof(int));
-			if (msg->msg_controllen < cmlen)
-				cmlen = msg->msg_controllen;
-			msg->msg_control_user += cmlen;
-			msg->msg_controllen -= cmlen;
+		scoped_user_write_access(cm, efault) {
+			unsafe_put_user(SOL_SOCKET, &cm->cmsg_level, efault);
+			unsafe_put_user(SCM_RIGHTS, &cm->cmsg_type, efault);
+			unsafe_put_user(cmlen, &cm->cmsg_len, efault);
 		}
+		cmlen = CMSG_SPACE(i * sizeof(int));
+		if (msg->msg_controllen < cmlen)
+			cmlen = msg->msg_controllen;
+		msg->msg_control_user += cmlen;
+		msg->msg_controllen -= cmlen;
 	}
 
+efault:
 	if (i < scm->fp->count || (scm->fp->count && fdmax <= 0))
 		msg->msg_flags |= MSG_CTRUNC;
 

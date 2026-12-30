@@ -2580,7 +2580,6 @@ SYSCALL_DEFINE2(shutdown, int, fd, int, how)
  */
 #define COMPAT_MSG(msg, member)	((MSG_CMSG_COMPAT & flags) ? &msg##_compat->member : &msg->member)
 #define COMPAT_NAMELEN(msg)	COMPAT_MSG(msg, msg_namelen)
-#define COMPAT_FLAGS(msg)	COMPAT_MSG(msg, msg_flags)
 
 struct used_address {
 	struct sockaddr_storage name;
@@ -2941,21 +2940,26 @@ static int ____sys_recvmsg(struct socket *sock, struct msghdr *msg_sys,
 		if (err < 0)
 			goto out;
 	}
-	err = __put_user((msg_sys->msg_flags & ~MSG_CMSG_COMPAT),
-			 COMPAT_FLAGS(msg));
-	if (err)
-		goto out;
-	if (MSG_CMSG_COMPAT & flags)
-		err = __put_user((unsigned long)msg_sys->msg_control - cmsg_ptr,
-				 &msg_compat->msg_controllen);
-	else
-		err = __put_user((unsigned long)msg_sys->msg_control - cmsg_ptr,
-				 &msg->msg_controllen);
-	if (err)
-		goto out;
+	cmsg_ptr = (unsigned long)msg_sys->msg_control - cmsg_ptr;
+	if (MSG_CMSG_COMPAT & flags) {
+		scoped_user_write_access(msg_compat, efault) {
+			unsafe_put_user(msg_sys->msg_flags & ~MSG_CMSG_COMPAT,
+					&msg_compat->msg_flags, efault);
+			unsafe_put_user(cmsg_ptr, &msg_compat->msg_controllen,
+					efault);
+		}
+	} else {
+		scoped_user_write_access(msg, efault) {
+			unsafe_put_user(msg_sys->msg_flags, &msg->msg_flags,
+					efault);
+			unsafe_put_user(cmsg_ptr, &msg->msg_controllen, efault);
+		}
+	}
 	err = len;
 out:
 	return err;
+efault:
+	return -EFAULT;
 }
 
 static int ___sys_recvmsg(struct socket *sock, struct user_msghdr __user *msg,
