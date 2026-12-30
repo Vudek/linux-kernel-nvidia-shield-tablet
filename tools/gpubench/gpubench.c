@@ -7,7 +7,7 @@
  *   gcc -O2 gpubench.c -o gpubench -lEGL -lGLESv2 -lm && ./gpubench
  *
  * With -w as the first argument, it draws into textures that are shared first,
- * like the buffers of a window.
+ * like the buffers of a window. With -c it only clears, with different colors.
  */
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -295,7 +295,37 @@ static void t_read(void)
 	glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
 }
 
-static const struct { const char *name; void (*fn)(void); } work[] = {
+/* 8 clears of the whole picture. The GPU has a table of colors for which it
+ * doesn't have to write the pixels of a compressed texture.
+ */
+static void clears(float v, float a)
+{
+	int i;
+
+	target(0);
+	glClearColor(v, v, v, a);
+	for (i = 0; i < 8; i++) {
+		glClear(GL_COLOR_BUFFER_BIT);
+		color(p_color, 1, i / 8.f, 0, 1);
+		rect(p_color, i / 8.f, 0.1f, 0.1f, 0.1f, 0);
+		quad();
+	}
+}
+static void t_clear_none(void) { glUseProgram(p_color); clears(0, 0); }
+static void t_clear_white(void) { glUseProgram(p_color); clears(1, 1); }
+static void t_clear_black(void) { glUseProgram(p_color); clears(0, 1); }
+static void t_clear_grey(void) { glUseProgram(p_color); clears(0.4f, 1); }
+
+struct work { const char *name; void (*fn)(void); };
+
+static const struct work clear_work[] = {
+	{ "clear, transparent (in the table)", t_clear_none },
+	{ "clear, white (in the table)", t_clear_white },
+	{ "clear, black", t_clear_black },
+	{ "clear, grey", t_clear_grey },
+};
+
+static const struct work all_work[] = {
 	{ "clear", t_clear }, { "opaque fill, 12 layers", t_fill },
 	{ "blended fill, 12 layers", t_blend }, { "UI: windows, shadows, text", t_ui },
 	{ "UI + 6 post-processing steps", t_post }, { "3D scene, near objects first", t_scene_front },
@@ -478,9 +508,12 @@ int main(int argc, char **argv)
 	EGLint n;
 	unsigned int i;
 	int window = argc > 1 && !strcmp(argv[1], "-w");
+	int clr = argc > 1 && !strcmp(argv[1], "-c");
+	const struct work *work = clr ? clear_work : all_work;
+	unsigned int count = clr ? sizeof(clear_work) / sizeof(*work) : sizeof(all_work) / sizeof(*work);
 
-	argc -= window;
-	argv += window;
+	argc -= window || clr;
+	argv += window || clr;
 	if (argc > 1)
 		seconds = atof(argv[1]);
 	if (argc > 3) {
@@ -504,8 +537,8 @@ int main(int argc, char **argv)
 		printf("drawing into shared textures, like the buffers of a window\n");
 	}
 
-	printf("%-32s %12s %10s\n", "", "ms per frame", "picture");
-	for (i = 0; i < sizeof(work) / sizeof(*work); i++) {
+	printf("%-34s %12s %10s\n", "", "ms per frame", "picture");
+	for (i = 0; i < count; i++) {
 		double r[2000], start, t, u;
 		uint32_t a;
 		int k = 0;
@@ -531,7 +564,7 @@ int main(int argc, char **argv)
 			errors++;
 			printf("the next line changes from frame to frame!\n");
 		}
-		printf("%-32s %12.3f   %08x\n", work[i].name, r[k / 2], a);
+		printf("%-34s %12.3f   %08x\n", work[i].name, r[k / 2], a);
 		while ((n = glGetError())) {
 			errors++;
 			printf("GL error 0x%x\n", n);
