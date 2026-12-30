@@ -113,7 +113,6 @@ void nouveau_bo_unpin_locked(struct nouveau_bo *nvbo);
 int  nouveau_bo_pin(struct nouveau_bo *, u32 flags, bool contig);
 int  nouveau_bo_unpin(struct nouveau_bo *);
 int  nouveau_bo_map(struct nouveau_bo *);
-bool nouveau_bo_needs_tags(struct nouveau_bo *nvbo);
 int  nouveau_bo_l2_off(struct nouveau_bo *);
 int  nouveau_bo_l2_off_locked(struct nouveau_bo *nvbo);
 bool nouveau_bo_l2_allowed(struct nouveau_cli *);

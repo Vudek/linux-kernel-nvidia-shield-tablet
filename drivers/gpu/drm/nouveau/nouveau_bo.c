@@ -266,7 +266,7 @@ nouveau_bo_comp_allowed(struct nouveau_cli *cli)
  * The contents of a compressed BO can only be read with its tags. On Tegra
  * these are lost when it's unmapped from the GPU, and nothing else can use them.
  */
-bool
+static bool
 nouveau_bo_needs_tags(struct nouveau_bo *nvbo)
 {
 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);

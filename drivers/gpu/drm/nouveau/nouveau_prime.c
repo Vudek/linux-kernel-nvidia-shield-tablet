@@ -89,7 +89,11 @@ int nouveau_gem_prime_pin(struct drm_gem_object *obj)
 	struct nouveau_bo *nvbo = nouveau_gem_object(obj);
 	int ret;
 
-	/* Other devices, like the display, don't read it through the GPU's L2 */
+	/*
+	 * Other devices, like the display, don't read it through the GPU's L2.
+	 * They can't import a compressed BO at all, but another process can use
+	 * it on this GPU, like the X server.
+	 */
 	ret = nouveau_bo_l2_off_locked(nvbo);
 	if (ret)
 		return ret;
@@ -127,10 +131,6 @@ struct dma_buf *nouveau_gem_prime_export(struct drm_gem_object *gobj,
 
 	if (nvbo->no_share)
 		return ERR_PTR(-EPERM);
-
-	/* The importer couldn't read it */
-	if (nouveau_bo_needs_tags(nvbo))
-		return ERR_PTR(-EOPNOTSUPP);
 
 	ret = ttm_bo_setup_export(&nvbo->bo, &ctx);
 	if (ret)
