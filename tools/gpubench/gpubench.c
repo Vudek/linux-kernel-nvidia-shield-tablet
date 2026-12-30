@@ -315,6 +315,8 @@ static uint32_t checksum(void)
 	return h;
 }
 
+static uint32_t checksum(void);
+
 /* what browsers and video players may do with a texture */
 static void share(EGLDisplay d, EGLContext c)
 {
@@ -322,13 +324,36 @@ static void share(EGLDisplay d, EGLContext c)
 	PFNEGLEXPORTDMABUFIMAGEMESAPROC export = (void *)eglGetProcAddress("eglExportDMABUFImageMESA");
 	EGLint stride = 0, offset = 0;
 	EGLImageKHR img;
+	uint32_t before;
 	int fd = -1;
 
-	img = create ? create(d, c, EGL_GL_TEXTURE_2D_KHR, (EGLClientBuffer)(uintptr_t)tex[2], 0) : 0;
+	/* fbo[0] has the picture of the last test */
+	before = checksum();
+	img = create ? create(d, c, EGL_GL_TEXTURE_2D_KHR, (EGLClientBuffer)(uintptr_t)tex[0], 0) : 0;
 	if (!img || !export || !strstr(eglQueryString(d, EGL_EXTENSIONS), "EGL_MESA_image_dma_buf_export"))
 		printf("share a texture: this Mesa doesn't support it\n");
+	else if (!export(d, img, &fd, &stride, &offset) || fd < 0)
+		printf("share a texture: FAILS\n");
 	else
-		printf("share a texture: %s\n", export(d, img, &fd, &stride, &offset) && fd >= 0 ? "ok" : "FAILS");
+		printf("share a texture: ok\n");
+	if (checksum() != before) {
+		errors++;
+		printf("the picture changed when it was shared!\n");
+	}
+	/* and use it again */
+	target(1);
+	glUseProgram(p_tex);
+	glBindTexture(GL_TEXTURE_2D, tex[0]);
+	color(p_tex, 1, 1, 1, 1);
+	rect(p_tex, 0, 0, 1, 1, 0);
+	quad();
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[1]);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[0]);
+	glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	if (checksum() != before) {
+		errors++;
+		printf("the shared texture is wrong when it's used again!\n");
+	}
 }
 
 static int by_value(const void *a, const void *b)
