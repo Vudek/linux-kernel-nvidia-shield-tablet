@@ -616,6 +616,21 @@ extern void flush_bp_all(void);
 #endif
 
 /*
+ * This is for entries that only allow more than before, mostly because a page
+ * is reused after a write fault. The other CPUs don't have to be interrupted
+ * for that: if one of them still has the old entry, it takes another fault,
+ * finds nothing to change and ends up here as well.
+ *
+ * That doesn't work for huge pages, as hugetlb_fault() doesn't flush anything
+ * if there's nothing to change. Neither does it for __copy_to_user_memcpy(),
+ * which can't take a fault after it has checked the page table.
+ */
+#if !defined(CONFIG_HUGETLB_PAGE) && !defined(CONFIG_UACCESS_WITH_MEMCPY)
+#define flush_tlb_fix_spurious_fault(vma, address, ptep) \
+	local_flush_tlb_page(vma, address)
+#endif
+
+/*
  * If PG_dcache_clean is not set for the page, we need to ensure that any
  * cache entries for the kernels virtual memory range are written
  * back to the page. On ARMv6 and later, the cache coherency is handled via
