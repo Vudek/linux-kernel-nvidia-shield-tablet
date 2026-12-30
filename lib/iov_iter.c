@@ -428,6 +428,8 @@ size_t copy_page_from_iter(struct page *page, size_t offset, size_t bytes,
 		return 0;
 	page += offset / PAGE_SIZE; // first subpage
 	offset %= PAGE_SIZE;
+	/* Don't map the page once more just to find that nothing is left */
+	bytes = min(bytes, iov_iter_count(i));
 	while (1) {
 		void *kaddr = kmap_local_page(page);
 		size_t n = min(bytes, (size_t)PAGE_SIZE - offset);
