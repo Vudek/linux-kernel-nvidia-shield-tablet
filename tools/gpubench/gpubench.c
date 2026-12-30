@@ -5,6 +5,9 @@
  * each line depends on the picture: it has to be the same for all settings.
  *
  *   gcc -O2 gpubench.c -o gpubench -lEGL -lGLESv2 -lm && ./gpubench
+ *
+ * With -w as the first argument, it draws into textures that are shared first,
+ * like the buffers of a window.
  */
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -318,6 +321,19 @@ static uint32_t checksum(void)
 static uint32_t checksum(void);
 
 /* what browsers and video players may do with a texture */
+/* Export a texture as a dma-buf, like the buffers of a window */
+static int export_tex(EGLDisplay d, EGLContext c, GLuint t)
+{
+	PFNEGLCREATEIMAGEKHRPROC create = (void *)eglGetProcAddress("eglCreateImageKHR");
+	PFNEGLEXPORTDMABUFIMAGEMESAPROC export = (void *)eglGetProcAddress("eglExportDMABUFImageMESA");
+	EGLint stride = 0, offset = 0;
+	EGLImageKHR img;
+	int fd = -1;
+
+	img = create ? create(d, c, EGL_GL_TEXTURE_2D_KHR, (EGLClientBuffer)(uintptr_t)t, 0) : 0;
+	return img && export && export(d, img, &fd, &stride, &offset) && fd >= 0;
+}
+
 static void share(EGLDisplay d, EGLContext c)
 {
 	PFNEGLCREATEIMAGEKHRPROC create = (void *)eglGetProcAddress("eglCreateImageKHR");
@@ -461,7 +477,10 @@ int main(int argc, char **argv)
 	EGLContext c;
 	EGLint n;
 	unsigned int i;
+	int window = argc > 1 && !strcmp(argv[1], "-w");
 
+	argc -= window;
+	argv += window;
 	if (argc > 1)
 		seconds = atof(argv[1]);
 	if (argc > 3) {
@@ -478,6 +497,12 @@ int main(int argc, char **argv)
 	param("tegra_comp");
 	param("tegra_zcull");
 	setup();
+	if (window) {
+		for (i = 0; i < 3; i++)
+			if (!export_tex(d, c, tex[i]))
+				return printf("can't share a texture\n"), 1;
+		printf("drawing into shared textures, like the buffers of a window\n");
+	}
 
 	printf("%-32s %12s %10s\n", "", "ms per frame", "picture");
 	for (i = 0; i < sizeof(work) / sizeof(*work); i++) {
