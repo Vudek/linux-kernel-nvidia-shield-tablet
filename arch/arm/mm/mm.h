@@ -4,6 +4,9 @@
 #include <linux/vmalloc.h>
 #include <linux/pgtable.h>
 
+#include <asm/cachetype.h>
+#include <asm/smp_plat.h>
+
 /* the upper-most page table pointer */
 extern pmd_t *top_pmd;
 
@@ -46,6 +49,17 @@ struct mem_type {
 const struct mem_type *get_mem_type(unsigned int type);
 
 void __flush_dcache_folio(struct address_space *mapping, struct folio *folio);
+
+/*
+ * Whether PG_dcache_clean also says that the I-cache holds nothing stale for
+ * the folio. That needs an I-cache with physical tags, so that a new mapping
+ * doesn't matter, and maintenance that reaches all CPUs.
+ */
+static inline bool dcache_clean_covers_icache(void)
+{
+	return cache_is_vipt_nonaliasing() && !icache_is_vivt_asid_tagged() &&
+	       !cache_ops_need_broadcast();
+}
 
 /*
  * ARM specific vm_struct->flags bits.

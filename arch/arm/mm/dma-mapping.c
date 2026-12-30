@@ -700,10 +700,31 @@ void arch_sync_dma_for_cpu(phys_addr_t paddr, size_t size,
 		dma_cache_maint_page(paddr, size, dir, dmac_unmap_area);
 	}
 
+	if (dir == DMA_TO_DEVICE)
+		return;
+
+	/*
+	 * The I-cache may hold what was in these pages before. It is only
+	 * invalidated for pages that aren't marked clean.
+	 */
+	if (dcache_clean_covers_icache()) {
+		while (size) {
+			struct folio *folio = pfn_folio(paddr / PAGE_SIZE);
+			size_t left = folio_size(folio) - offset_in_folio(folio, paddr);
+
+			if (test_bit(PG_dcache_clean, &folio->flags.f))
+				clear_bit(PG_dcache_clean, &folio->flags.f);
+			left = min(left, size);
+			paddr += left;
+			size -= left;
+		}
+		return;
+	}
+
 	/*
 	 * Mark the D-cache clean for these pages to avoid extra flushing.
 	 */
-	if (dir != DMA_TO_DEVICE && size >= PAGE_SIZE) {
+	if (size >= PAGE_SIZE) {
 		struct folio *folio = pfn_folio(paddr / PAGE_SIZE);
 		size_t offset = offset_in_folio(folio, paddr);
 
