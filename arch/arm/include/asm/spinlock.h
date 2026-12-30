@@ -106,9 +106,32 @@ static inline int arch_spin_trylock(arch_spinlock_t *lock)
 
 static inline void arch_spin_unlock(arch_spinlock_t *lock)
 {
+	unsigned long tmp;
+	arch_spinlock_t lockval;
+
 	smp_mb();
-	lock->tickets.owner++;
-	dsb_sev();
+
+	/*
+	 * Only wake up the other CPUs if one of them is waiting for this lock:
+	 * the DSB is expensive, and most locks aren't contended.
+	 *
+	 * This needs the exclusive access to the whole lock. A CPU either takes
+	 * its ticket before the STREX, then its ticket shows up here, or after
+	 * it, then it gets the new owner along with the ticket and doesn't wait.
+	 * UADD16 keeps an overflow of the owner out of the next ticket.
+	 */
+	__asm__ __volatile__(
+"1:	ldrex	%0, [%2]\n"
+"	uadd16	%0, %0, %3\n"
+"	strex	%1, %0, [%2]\n"
+"	teq	%1, #0\n"
+"	bne	1b"
+	: "=&r" (lockval), "=&r" (tmp)
+	: "r" (&lock->slock), "r" (1)
+	: "memory", "cc");
+
+	if (lockval.tickets.owner != lockval.tickets.next)
+		dsb_sev();
 }
 
 static inline int arch_spin_value_unlocked(arch_spinlock_t lock)
