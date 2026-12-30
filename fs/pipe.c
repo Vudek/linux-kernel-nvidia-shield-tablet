@@ -49,6 +49,12 @@
 #define PIPE_MIN_DEF_BUFFERS 2
 
 /*
+ * No highmem: only the kernel accesses these pages, usually for a few bytes.
+ * Mapping one for that, twice for each message, takes longer than the copy.
+ */
+#define PIPE_PAGE_GFP (GFP_USER | __GFP_ACCOUNT)
+
+/*
  * The max size that a non-root user is allowed to grow the pipe. Can
  * be set by root in /proc/sys/fs/pipe-max-size
  */
@@ -155,7 +161,7 @@ static void anon_pipe_prefill_and_lock(struct pipe_inode_info *pipe, size_t tota
 	}
 
 	while (n < need) {
-		struct page *page = alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
+		struct page *page = alloc_page(PIPE_PAGE_GFP);
 
 		if (!page)
 			break;
@@ -201,7 +207,7 @@ static struct page *anon_pipe_get_page(struct pipe_inode_info *pipe)
 		return page;
 
 	/* FWIW: This is called with pipe->mutex held */
-	return alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
+	return alloc_page(PIPE_PAGE_GFP);
 }
 
 static void anon_pipe_put_page(struct pipe_inode_info *pipe,
