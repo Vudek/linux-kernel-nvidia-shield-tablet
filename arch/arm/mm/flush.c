@@ -91,7 +91,7 @@ void flush_cache_range(struct vm_area_struct *vma, unsigned long start, unsigned
 		    : "cc");
 	}
 
-	if (vma->vm_flags & VM_EXEC)
+	if (vma->vm_flags & VM_EXEC && !dcache_clean_covers_icache())
 		__flush_icache_all();
 }
 
@@ -287,6 +287,7 @@ void __sync_icache_dcache(pte_t pteval)
 	unsigned long pfn;
 	struct folio *folio;
 	struct address_space *mapping;
+	bool clean;
 
 	if (cache_is_vipt_nonaliasing() && !pte_exec(pteval))
 		/* only flush non-aliasing VIPT caches for exec mappings */
@@ -304,13 +305,28 @@ void __sync_icache_dcache(pte_t pteval)
 	else
 		mapping = NULL;
 
-	if (!test_bit(PG_dcache_clean, &folio->flags.f)) {
+	clean = test_bit(PG_dcache_clean, &folio->flags.f);
+	if (!clean)
 		__flush_dcache_folio(mapping, folio);
-		set_bit(PG_dcache_clean, &folio->flags.f);
+
+	if (pte_exec(pteval)) {
+		/*
+		 * Page cache that hasn't changed since the I-cache was last
+		 * invalidated for it can't be stale there. Some CPUs still
+		 * need to forget the branches of an older mapping.
+		 */
+		if (clean && dcache_clean_covers_icache() &&
+		    !folio_test_anon(folio)) {
+			__flush_bp_all();
+			dsb(ishst);
+		} else {
+			__flush_icache_all();
+		}
 	}
 
-	if (pte_exec(pteval))
-		__flush_icache_all();
+	/* Only now, as other CPUs rely on it for both caches */
+	if (!clean)
+		set_bit(PG_dcache_clean, &folio->flags.f);
 }
 #endif
 
