@@ -63,8 +63,18 @@ static inline void *kmap_high_get(const struct page *page)
 }
 #endif /* !ARCH_NEEDS_KMAP_HIGH_GET */
 
-#define arch_kmap_local_post_map(vaddr, pteval)				\
-	local_flush_tlb_kernel_page(vaddr)
+/*
+ * The entry was empty until now, so there's nothing in the TLB for it: it has
+ * been flushed when the last mapping was removed, and an entry that causes a
+ * translation fault is never held in the TLB. It only has to be visible to the
+ * page table walker before the first access.
+ */
+static inline void arch_kmap_local_post_map(unsigned long vaddr, pte_t pteval)
+{
+	dsb(nshst);
+	isb();
+}
+#define arch_kmap_local_post_map arch_kmap_local_post_map
 
 #define arch_kmap_local_pre_unmap(vaddr)				\
 do {									\
