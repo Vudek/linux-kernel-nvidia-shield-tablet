@@ -38,6 +38,7 @@ static int __maybe_unused spectre_v2_get_cpu_fw_mitigation_state(void)
 #ifdef CONFIG_HARDEN_BRANCH_PREDICTOR
 DEFINE_PER_CPU(harden_branch_predictor_fn_t, harden_branch_predictor_fn);
 
+extern void cpu_v7_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm);
 extern void cpu_v7_iciallu_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm);
 extern void cpu_v7_bpiall_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm);
 extern void cpu_v7_smc_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm);
@@ -105,7 +106,30 @@ static unsigned int spectre_v2_install_workaround(unsigned int method)
 
 	return SPECTRE_MITIGATED;
 }
+
+/*
+ * ICIALLU only invalidates the branch predictor if the firmware has set the
+ * IBE bit. Without it, invalidating the I-cache on each context switch costs
+ * time and protects from nothing. All CPUs can share one switch_mm(), so keep
+ * the ICIALLU as soon as one of them has the bit.
+ */
+static void spectre_v2_ca15_set_switch_mm(bool ibe)
+{
+	static bool any_ibe;
+
+	any_ibe |= ibe;
+	if (any_ibe) {
+		if (cpu_do_switch_mm != cpu_v7_iciallu_switch_mm)
+			cpu_do_switch_mm = cpu_v7_iciallu_switch_mm;
+	} else if (cpu_do_switch_mm != cpu_v7_switch_mm) {
+		cpu_do_switch_mm = cpu_v7_switch_mm;
+	}
+}
 #else
+static void spectre_v2_ca15_set_switch_mm(bool ibe)
+{
+}
+
 static unsigned int spectre_v2_install_workaround(unsigned int method)
 {
 	pr_info_once("Spectre V2: workarounds disabled by configuration\n");
@@ -285,7 +309,10 @@ void cpu_v7_ca8_ibe(void)
 
 void cpu_v7_ca15_ibe(void)
 {
-	if (check_spectre_auxcr(this_cpu_ptr(&spectre_warned), BIT(0)))
+	bool ibe = check_spectre_auxcr(this_cpu_ptr(&spectre_warned), BIT(0));
+
+	spectre_v2_ca15_set_switch_mm(ibe);
+	if (ibe)
 		cpu_v7_spectre_v2_init();
 	cpu_v7_spectre_bhb_init();
 }
