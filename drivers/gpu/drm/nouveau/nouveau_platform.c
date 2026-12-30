@@ -395,12 +395,43 @@ static const struct of_device_id nouveau_platform_match[] = {
 MODULE_DEVICE_TABLE(of, nouveau_platform_match);
 #endif
 
+/*
+ * Leave nothing in the GPU for the next boot: write back its caches, reset it
+ * and remove the supply. If a job doesn't end, leave the GPU as it is.
+ */
+static void nouveau_platform_stop(struct device *dev)
+{
+	struct nouveau_drm *drm = dev_get_drvdata(dev);
+	int ret;
+
+	/* User space can still run, but must not use the GPU any more. */
+	nouveau_platform_unplug_lost(drm);
+
+	ret = nouveau_drm_wait_idle(drm, 3 * HZ);
+	if (!ret)
+		ret = nouveau_do_suspend(drm, false);
+	if (!ret)
+		ret = nvkm_device_tegra_power_down(nouveau_platform_tegra(dev));
+	if (ret)
+		dev_warn(dev, "GPU isn't off for the shutdown: %d\n", ret);
+	else
+		dev_info(dev, "GPU is off\n");
+}
+
 /* The GPU supply must not change any more when the PMIC turns the system off. */
 static void nouveau_platform_shutdown(struct platform_device *pdev)
 {
+	struct nouveau_drm *drm = platform_get_drvdata(pdev);
+	int ret;
+
 	/* A later resume would turn the supply on and change the clock. */
-	pm_runtime_get_sync(&pdev->dev);
+	ret = pm_runtime_get_sync(&pdev->dev);
 	gk20a_devfreq_suspend(&pdev->dev);
+
+	if ((ret < 0 && ret != -EACCES) || !drm || !drm->rpm_dev || drm->lost)
+		return;
+
+	nouveau_platform_stop(&pdev->dev);
 }
 
 struct platform_driver nouveau_platform_driver = {
